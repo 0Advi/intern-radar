@@ -92,7 +92,7 @@ the bounce reason, record it in the tracker notes, and do not try other addresse
      SmartRecruiters, Workday), the Sarthzk internship-tracker feed and Unstop (stipend ≥ ₹40k), and
      writes `data/postings.json` and `data/sweep_log.json`. Each posting has a `bucket` (`match`, or
      `check` when the city or role is unclear), an `auto` pre-screen of its own text (`no` when it
-     states a rule Aditya fails, e.g. another graduation year, Master's/PhD only, CGPA above 8.38),
+     states a rule Aditya fails, e.g. another graduation year, Master's/PhD only, CGPA above the one in profile.md),
      `posted`, `deadline`, and the full `description`. A posting is `gone` after 3 sweeps without it.
      `--selftest` checks the filters; `--probe name1 name2` finds which ATS hosts a company.
   2. `tools/fetch_details.py` fills in text for Workday / SmartRecruiters postings.

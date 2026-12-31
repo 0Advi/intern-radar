@@ -1,5 +1,5 @@
 {
- "_comment": "Tier-1 providers, tried in this order. Model ids change: run `python3 tools/llm.py --models <provider>` after adding a key and pin a real id here. Only PUBLIC text (job postings, company web pages) may go to these providers.",
+ "_comment": "Tier-1 providers, tried in this order. Model ids change: run `python3 tools/llm.py --models <provider>` after adding a key and pin a real id here. Only PUBLIC text (job postings, company web pages) may go to these providers. Free tiers change often: re-check limits before relying on one (last checked 31 Dec 2026).",
  "providers": [
   {
    "name": "deepseek",
@@ -8,7 +8,7 @@
    "json_mode": true,
    "rpm": 60,
    "daily_requests": 2000,
-   "notes": "Paid, very cheap. Hosted in China: public text only."
+   "notes": "Paid, very cheap. Hosted in China: public text only. Check the model id with --models deepseek."
   },
   {
    "name": "openai",
@@ -35,16 +35,16 @@
    "json_mode": true,
    "rpm": 5,
    "daily_requests": 300,
-   "notes": "Free trial, ~1M tokens/day."
+   "notes": "Free TRIAL only now: $5 of credit that expires 30 days after it is granted; no renewing free tier. Remove this entry once the trial ends. 5 rpm, ~1M tokens/day during the trial."
   },
   {
    "name": "openrouter",
    "base_url": "https://openrouter.ai/api/v1",
    "model": "deepseek/deepseek-chat:free",
    "json_mode": false,
-   "rpm": 15,
+   "rpm": 20,
    "daily_requests": 45,
-   "notes": "Free models: 50 requests/day (1,000 after a one-time $10 top-up)."
+   "notes": "Free models: 20 rpm, 50 requests/day (1,000 after a one-time $10 top-up). Free model ids come and go: check with --models openrouter."
   }
  ],
  "max_input_chars": 24000,

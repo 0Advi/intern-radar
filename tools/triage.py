@@ -12,7 +12,7 @@ How a card is made safe:
   * The model must quote the posting for every field. A field whose quote is not found verbatim in the
     posting text (tools/llm.quote_ok) is blanked: invented facts never survive.
   * The model may only mark a hard fail (another graduation year, Master's/PhD only, CGPA cut-off above
-    8.38, not in India) and only with a quote that verifies. Everything else goes up to Claude.
+    the one in profile.md, not in India) and only with a quote that verifies. Everything else goes up to Claude.
   * TRIAL MODE (default): cards are advisory only. Nothing is written to details.json or the tracker,
     so the widget and alerts still come from Claude's verdicts. `--apply-rejects` (after the trial) turns
     verified hard fails into details.json entries with verdict "no".
@@ -29,6 +29,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import llm  # noqa: E402
+from candidate import CGPA, GRAD_YEAR  # noqa: E402  (read from the git-ignored profile.md)
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
@@ -48,11 +49,21 @@ Return JSON with exactly these keys:
   as written), conversion (full-time / PPO wording), batch (graduation years allowed), degree (degrees
   allowed), cgpa_min, deadline (last date to apply).
 - "hard_fail": {"code": one of "grad_year", "postgrad_only", "cgpa_above", "not_india" or null,
-  "quote": exact posting text proving it or null}. The candidate graduates in 2027 with a B.Tech in CS
-  and CGPA 8.38. Only use a code when the posting states that rule outright; when unsure use null.
+  "quote": exact posting text proving it or null}. CANDIDATE Only use a code when the posting states
+  that rule outright; when unsure use null.
 - "score": integer 0-10, how well the role fits a Bengaluru software / data / AI intern starting Jan 2027
   with stipend >= Rs 40k/month and a full-time path. "why": one short sentence.""".replace(
     "FIELDS", ", ".join(FIELDS))
+
+
+def candidate_line(cgpa=CGPA, grad_year=GRAD_YEAR):
+    """The candidate's facts for the prompt. An unknown fact turns off the hard fail that needs it."""
+    year = f"graduates in {grad_year}" if grad_year else "has an unknown graduation year (never use grad_year)"
+    grade = f"has CGPA {cgpa}" if cgpa is not None else "has an unknown CGPA (never use cgpa_above)"
+    return f"The candidate is a B.Tech CS student who {year} and {grade}."
+
+
+SYSTEM = SYSTEM.replace("CANDIDATE", candidate_line())
 
 SCHEMA = {"company": str, "role": str, "tech_role": bool, "score": int, "why": str,
           "hard_fail": {"code": (str, type(None)), "quote": (str, type(None))},
@@ -139,6 +150,9 @@ def run_new(limit=60):
             if url in hits:
                 hits[url]["status"] = "carded"
                 save(DATA / "search_hits.json", hits)
+        except llm.PrivateTextError as e:
+            failed += 1                        # this one text only; the providers are fine
+            print(f"  left for Claude {url}: {str(e)[:120]}")
         except llm.LLMError as e:
             print(f"Tier 1 unavailable, stopping triage: {str(e)[:160]}")
             break
@@ -248,8 +262,23 @@ def selftest():
     try:
         make_card("https://x/job3", posting + " Contact Aditya Kumar Singh.")
         bad.append("privacy guard bypassed")
-    except llm.LLMError:
+    except llm.PrivateTextError:
         pass
+    if "8.38" in SYSTEM or "unknown CGPA" not in candidate_line(None, 2027) or "2027" not in candidate_line(8.6, 2027):
+        bad.append("candidate facts in the prompt")
+    cards_path = CARDS
+    calls = []
+    llm.TRANSPORT = lambda p, k, m, j: (calls.append(1), fake(p, k, m, j))[1]
+    llm.CACHE = scratch / "c3"
+    orig = candidates
+    globals()["candidates"] = lambda: [("https://x/a", "We use Skyway and BioVeritas data. " + posting, ""),
+                                       ("https://x/b", posting, "")]
+    try:
+        run_new()
+    finally:
+        globals()["candidates"] = orig
+    if "https://x/b" not in load(cards_path, {}):
+        bad.append("one private-looking posting stopped the rest of triage")
     print("selftest:", "all checks pass" if not bad else f"FAILED: {bad}")
     return 1 if bad else 0
 
