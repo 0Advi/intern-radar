@@ -135,6 +135,10 @@ enum Check {
     }
 }
 
+
+/// The C flock(2) call. In Swift the name `flock` resolves to the `struct flock` type, so the function is
+/// bound by its symbol name. Same lock semantics as Python's fcntl.flock on data/.state.lock.
+@_silgen_name("flock") private func cFlock(_ fd: Int32, _ operation: Int32) -> Int32
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate,
                          WKScriptMessageHandler, UNUserNotificationCenterDelegate {
     let root = AppDelegate.resolveRoot()
@@ -569,11 +573,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         let deadline = Date().addingTimeInterval(10)
         var locked = false
         while !locked {
-            if Darwin.flock(fd, LOCK_EX | LOCK_NB) == 0 { locked = true; break }
+            if cFlock(fd, LOCK_EX | LOCK_NB) == 0 { locked = true; break }
             if Date() >= deadline { report("state lock busy for 10 s; writing anyway"); break }
             usleep(100_000)
         }
-        defer { if locked { _ = Darwin.flock(fd, LOCK_UN) } }
+        defer { if locked { _ = cFlock(fd, LOCK_UN) } }
         body()
     }
 
