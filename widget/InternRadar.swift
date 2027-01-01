@@ -1,7 +1,16 @@
 // Intern Radar — a desktop widget that shows dashboard/index.html, runs the job-board sweep every
 // 5 hours (and as soon as the Mac is awake and online if a sweep is overdue), and queues links
 // pasted into it for Claude to research (data/inbox.json).
-// Build with widget/build.sh. The project root is two levels above the .app bundle.
+// Build with widget/build.sh.
+//
+// Project root: $RADAR_ROOT, else `defaults write local.internradar.widget root /path/to/intern-radar`,
+// else two levels above the .app bundle. Python: $RADAR_PYTHON, else the "python" default, else
+// `python3` on PATH; always started through /usr/bin/env.
+//
+// Security model: dashboard/index.html is built from data other people control (scraped postings,
+// model-written research). The page runs under a nonce CSP, but the bridge below still treats every
+// message as hostile: only the dashboard's own main frame may post, every field is validated, keys and
+// URLs must be ones the dashboard itself rendered, and the web view can never navigate anywhere else.
 
 import Cocoa
 import EventKit
@@ -9,9 +18,130 @@ import Network
 import UserNotifications
 import WebKit
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate,
+/// WKUserContentController retains its handlers; this proxy keeps that reference weak so the app
+/// delegate (and its web view) are not kept alive by a retain cycle.
+final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var target: WKScriptMessageHandler?
+    init(_ target: WKScriptMessageHandler) { self.target = target }
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.userContentController(controller, didReceive: message)
+    }
+}
+
+/// What the currently built dashboard shows, read from the JSON embedded in index.html. Bridge messages
+/// may only refer to these keys / URLs / copyable texts.
+struct KnownDashboard {
+    struct Entry { let url: String; let title: String; let mailTo: String }
+    var entries: [String: Entry] = [:]
+    var urls: Set<String> = []
+    var copyable: Set<String> = []
+
+    static func normalize(_ text: String) -> String {
+        text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+    }
+
+    static func load(from page: URL) -> KnownDashboard {
+        var known = KnownDashboard()
+        guard let html = try? String(contentsOf: page, encoding: .utf8),
+              let open = html.range(of: "<script id=\"data\""),
+              let gt = html.range(of: ">", range: open.upperBound..<html.endIndex),
+              let close = html.range(of: "</script>", range: gt.upperBound..<html.endIndex),
+              let data = String(html[gt.upperBound..<close.lowerBound]).data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data),
+              let all = object as? [String: Any] else { return known }
+        for (key, value) in all {
+            guard let o = value as? [String: Any] else { continue }
+            let url = o["url"] as? String ?? ""
+            let title = "\(o["company"] as? String ?? "") — \(o["role"] as? String ?? "")"
+            known.entries[key] = Entry(url: url, title: title, mailTo: o["mailTo"] as? String ?? "")
+            if !url.isEmpty { known.urls.insert(url) }
+            guard let d = o["details"] as? [String: Any] else { continue }
+            for c in d["contacts"] as? [[String: Any]] ?? [] {
+                if let e = c["email"] as? String, !e.isEmpty { known.copyable.insert(normalize(e)) }
+            }
+            if let draft = d["draft"] as? [String: Any], let body = draft["body"] as? String, !body.isEmpty {
+                known.copyable.insert(normalize(body))
+            }
+        }
+        return known
+    }
+}
+
+/// Validation for everything that crosses the JS bridge or comes from data files.
+enum Check {
+    static let messageTypes: Set<String> = ["link", "mail", "seen", "copy", "applied", "stage"]
+    static let stages: Set<String> = ["applied", "assessment", "interview", "offer", "rejected", "withdrawn"]
+
+    /// Control and format characters (newlines, bidi overrides, zero-width) become spaces, runs of
+    /// spaces collapse, the result is cut to `max` characters. Text queued for a Claude run is one line.
+    static func oneLine(_ text: String, max: Int) -> String {
+        var out = ""
+        for scalar in text.unicodeScalars.prefix(max * 4) {
+            let bad = CharacterSet.controlCharacters.contains(scalar) || scalar == "\u{2028}" || scalar == "\u{2029}"
+            out.unicodeScalars.append(bad ? " " : scalar)
+        }
+        let collapsed = out.split(separator: " ", omittingEmptySubsequences: true).joined(separator: " ")
+        return String(collapsed.prefix(max))
+    }
+
+    /// A key as the dashboard writes it (often a posting URL): 1...2000 characters, no control characters.
+    static func key(_ value: Any?) -> String? {
+        guard let k = value as? String, !k.isEmpty, k.count <= 2000,
+              !k.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return nil }
+        return k
+    }
+
+    /// An absolute http(s) URL with a host, at most 2000 characters.
+    static func httpURL(_ value: Any?) -> URL? {
+        guard let text = value as? String, text.count <= 2000,
+              !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) || $0 == " " }),
+              // Some board URLs carry characters (| [ ]) that URL(string:) rejects: encode them and retry.
+              let url = URL(string: text)
+                ?? text.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed).flatMap({ URL(string: $0) }),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https", let host = url.host, !host.isEmpty else { return nil }
+        return url
+    }
+
+    /// A link the user may open in the default browser / mail app.
+    static func externalURL(_ url: URL) -> URL? {
+        switch url.scheme?.lowercased() ?? "" {
+        case "http", "https": return httpURL(url.absoluteString)
+        case "mailto": return url.absoluteString.count <= 2000 ? url : nil
+        default: return nil
+        }
+    }
+
+    /// YYYY-MM-DD that is a real calendar date.
+    static func isoDay(_ value: Any?) -> Date? {
+        guard let text = value as? String, text.count == 10,
+              text.range(of: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$", options: .regularExpression) != nil else { return nil }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.calendar = Calendar(identifier: .gregorian)
+        f.timeZone = .current
+        f.dateFormat = "yyyy-MM-dd"
+        f.isLenient = false
+        guard let date = f.date(from: text), f.string(from: date) == text else { return nil }
+        return date
+    }
+
+    static func email(_ value: Any?) -> String? {
+        guard let text = value as? String, text.count <= 254,
+              !text.contains(where: { $0.isWhitespace }),
+              text.range(of: "^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,190}\\.[A-Za-z]{2,24}$",
+                         options: .regularExpression) != nil else { return nil }
+        return text
+    }
+}
+
+
+/// The C flock(2) call. In Swift the name `flock` resolves to the `struct flock` type, so the function is
+/// bound by its symbol name. Same lock semantics as Python's fcntl.flock on data/.state.lock.
+@_silgen_name("flock") private func cFlock(_ fd: Int32, _ operation: Int32) -> Int32
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate,
                          WKScriptMessageHandler, UNUserNotificationCenterDelegate {
-    let root = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
+    let root = AppDelegate.resolveRoot()
     let sweepInterval: TimeInterval = 5 * 3600
     let retryAfterFailure: TimeInterval = 15 * 60
     let compactHeight: CGFloat = 112
@@ -34,6 +164,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     let events = EKEventStore()
     var remindersAllowed = false
     let maxBannersPerDay = 3
+    /// Serial queue for the JSON files the widget writes (inbox, applied, stages, seen).
+    let io = DispatchQueue(label: "local.internradar.io", qos: .userInitiated)
+    var known = KnownDashboard()
+    var rebuildWork: DispatchWorkItem?
+    var buildRunning = false
+    var buildAgain = false
+
+    /// $RADAR_ROOT, else the "root" user default, else two folders above the .app bundle.
+    static func resolveRoot() -> URL {
+        let env = ProcessInfo.processInfo.environment["RADAR_ROOT"] ?? ""
+        let saved = UserDefaults.standard.string(forKey: "root") ?? ""
+        for candidate in [env, saved] where !candidate.isEmpty {
+            return URL(fileURLWithPath: (candidate as NSString).expandingTildeInPath, isDirectory: true)
+        }
+        return Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
+    }
+
+    var sweepScript: URL { root.appendingPathComponent("tools/run_sweep.sh") }
+    var rootLooksRight: Bool { FileManager.default.isReadableFile(atPath: sweepScript.path) }
+
+    /// $RADAR_PYTHON, else the "python" user default, else the first full Python install found
+    /// (Anaconda, Homebrew, python.org), else python3 from PATH (run through /usr/bin/env).
+    /// launchd's PATH only has /usr/bin, whose python3 is a stub when the command-line tools are missing.
+    var pythonPath: String {
+        let env = ProcessInfo.processInfo.environment["RADAR_PYTHON"] ?? ""
+        let saved = defaults.string(forKey: "python") ?? ""
+        for candidate in [env, saved] where !candidate.isEmpty && !candidate.contains("=") {
+            return (candidate as NSString).expandingTildeInPath
+        }
+        for path in ["/opt/anaconda3/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3"]
+        where FileManager.default.isExecutableFile(atPath: path) {
+            return path
+        }
+        return "python3"
+    }
+
+    func childEnvironment() -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        env["RADAR_ROOT"] = root.path
+        env["RADAR_PYTHON"] = pythonPath
+        if (env["PATH"] ?? "").isEmpty { env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin" }
+        return env
+    }
+
+    func pythonProcess(_ script: String) -> Process {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        task.arguments = [pythonPath, root.appendingPathComponent(script).path]
+        task.environment = childEnvironment()
+        task.currentDirectoryURL = root
+        return task
+    }
+
+    func sweepProcess() -> Process {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        task.arguments = [sweepScript.path]
+        task.environment = childEnvironment()
+        task.currentDirectoryURL = root
+        return task
+    }
 
     var page: URL { root.appendingPathComponent("dashboard/index.html") }
     var dataDir: URL { root.appendingPathComponent("data") }
@@ -106,9 +297,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         glass.state = .active
 
         let config = WKWebViewConfiguration()
-        config.userContentController.add(self, name: "radar")
+        config.userContentController.add(WeakScriptMessageHandler(self), name: "radar")
+        config.preferences.javaScriptCanOpenWindowsAutomatically = false
         web = WKWebView(frame: NSRect(origin: .zero, size: size), configuration: config)
         web.navigationDelegate = self
+        web.uiDelegate = self
         web.setValue(false, forKey: "drawsBackground")
         web.autoresizingMask = [.width, .height]
         glass.addSubview(web)
@@ -210,24 +403,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         try? "\(Date()) \(text)\n".write(to: url, atomically: true, encoding: .utf8)
     }
 
+    func showMessage(_ html: String) {
+        web.loadHTMLString("<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline'\">"
+            + "<body style='font:13px -apple-system;padding:44px 18px;color:#888'>\(html)</body>", baseURL: nil)
+    }
+
+    static func htmlEscape(_ text: String) -> String {
+        text.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;").replacingOccurrences(of: "\"", with: "&quot;")
+    }
+
     func reload() {
+        guard rootLooksRight else {
+            let path = AppDelegate.htmlEscape(root.path)
+            showMessage("Intern Radar can't find <b>tools/run_sweep.sh</b> in<br><code>\(path)</code><br><br>"
+                + "If macOS asked for access to the folder, choose Allow and reopen the widget. Otherwise point it at "
+                + "the project: set RADAR_ROOT, or run<br><code>defaults write local.internradar.widget root "
+                + "/path/to/intern-radar</code><br>and reopen Intern Radar.")
+            report("project root \(root.path) has no readable tools/run_sweep.sh")
+            return
+        }
         guard FileManager.default.isReadableFile(atPath: page.path) else {
-            web.loadHTMLString("<body style='font:13px -apple-system;padding:44px 18px;color:#888'>"
-                + "Intern Radar can't read its dashboard yet.<br><br>If macOS asked for access to the "
-                + "Desktop folder, choose Allow, then pick “Sweep now” from the ◎ Radar menu.</body>", baseURL: nil)
+            showMessage("Intern Radar can't read its dashboard yet.<br><br>If macOS asked for access to the "
+                + "Desktop folder, choose Allow, then pick “Sweep now” from the ◎ Radar menu.")
             report("cannot read \(page.path) (Desktop access not granted?)")
             return
         }
         loadedVersion = modified(page)
         web.loadFileURL(page, allowingReadAccessTo: page.deletingLastPathComponent())
+        let pageURL = page
+        io.async { [weak self] in
+            let fresh = KnownDashboard.load(from: pageURL)
+            DispatchQueue.main.async { self?.known = fresh }
+        }
         refreshAlerts()
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         let js = "document.title + ' | tabs=' + document.querySelectorAll('.tab').length + ' | widget=' + document.documentElement.classList.contains('widget')"
-        webView.evaluateJavaScript(js) { result, _ in
+        webView.evaluateJavaScript(js) { [weak self] result, _ in
+            guard let self = self else { return }
             self.report("page shown: \(result ?? "?") | visible=\(self.window.isVisible) frame=\(self.window.frame)")
         }
+    }
+
+    /// The dashboard file itself (fragments ignored), compared as standardized file URLs.
+    func isDashboard(_ url: URL?) -> Bool {
+        guard let url = url, url.isFileURL, url.query == nil else { return false }
+        return url.standardizedFileURL.resolvingSymlinksInPath().path
+            == page.standardizedFileURL.resolvingSymlinksInPath().path
     }
 
     func modified(_ url: URL) -> Date {
@@ -240,50 +464,121 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         sweepIfDue()
     }
 
+    /// The page that holds the message bridge never leaves the dashboard: only the dashboard file and
+    /// about:blank load in the main frame; subframes and every other scheme are cancelled. A link the
+    /// user clicks (http/https/mailto) opens in the default browser or mail app instead.
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let url = action.request.url else { decisionHandler(.cancel); return }
-        if action.navigationType == .linkActivated {
-            if ["http", "https", "mailto"].contains(url.scheme?.lowercased() ?? "") { NSWorkspace.shared.open(url) }
-            decisionHandler(.cancel)
-        } else if url.isFileURL || url.absoluteString == "about:blank" {
+        let mainFrame = action.targetFrame?.isMainFrame ?? false
+        if mainFrame && action.navigationType != .linkActivated
+            && (isDashboard(url) || url.absoluteString == "about:blank") {
             decisionHandler(.allow)
-        } else {
-            decisionHandler(.cancel)   // the page that holds the message bridge never leaves the dashboard
+            return
         }
+        if mainFrame && action.navigationType == .linkActivated && isDashboard(url) {
+            decisionHandler(.allow)    // an in-page #fragment link
+            return
+        }
+        decisionHandler(.cancel)
+        if action.navigationType == .linkActivated, let external = Check.externalURL(url) {
+            NSWorkspace.shared.open(external)
+        }
+    }
+
+    /// target=_blank / window.open never create a second web view; a clicked http(s) link opens in the browser.
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                 for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if action.navigationType == .linkActivated, let url = action.request.url, let link = Check.httpURL(url.absoluteString) {
+            NSWorkspace.shared.open(link)
+        }
+        return nil
     }
 
     // MARK: messages from the page
 
+    /// Every message is validated: it must come from the dashboard's own main frame in our web view,
+    /// have an allow-listed type, and refer only to keys / URLs / texts the current dashboard rendered.
+    /// Anything else is dropped silently.
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard let body = message.body as? [String: Any], let type = body["type"] as? String else { return }
+        guard message.name == "radar", message.webView === web, message.frameInfo.isMainFrame,
+              isDashboard(message.frameInfo.request.url),
+              let body = message.body as? [String: Any],
+              let type = body["type"] as? String, Check.messageTypes.contains(type) else { return }
         switch type {
         case "link":
-            if let text = body["text"] as? String { queueLink(text) }
+            guard let raw = body["text"] as? String else { return }
+            let text = Check.oneLine(raw, max: 2000)
+            if !text.isEmpty { queueLink(text) }
         case "mail":
-            if let key = body["key"] as? String { queueMail(key, body) }
+            guard let key = Check.key(body["key"]), let entry = known.entries[key] else { return }
+            // The address is never taken from the page: the dashboard's own data names it, and the
+            // Claude run that drafts the email looks it up again. A page value must at least agree.
+            let pageEmail = body["email"] as? String ?? ""
+            let email = Check.email(entry.mailTo) ?? ""
+            if !pageEmail.isEmpty && pageEmail != email { return }
+            queueMail(key, title: entry.title, email: email)
         case "seen":
-            if let key = body["key"] as? String, let stamp = body["stamp"] as? String {
-                var seen = (readJSON("seen.json") as? [String: Any]) ?? [:]
-                seen[key] = stamp
-                writeJSON(seen, "seen.json")
-                rebuildDashboard()
-            }
+            guard let key = Check.key(body["key"]), known.entries[key] != nil,
+                  let rawStamp = body["stamp"] as? String else { return }
+            let stamp = Check.oneLine(rawStamp, max: 40)
+            onIO({ me in
+                me.withStateLock {
+                    var seen = (me.readJSON("seen.json") as? [String: Any]) ?? [:]
+                    seen[key] = stamp
+                    me.writeJSON(seen, "seen.json")
+                }
+            }, then: { me in me.rebuildDashboard() })
         case "copy":
-            if let text = body["text"] as? String {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(text, forType: .string)
-            }
+            guard let text = body["text"] as? String, !text.isEmpty, text.count <= 4000,
+                  known.copyable.contains(KnownDashboard.normalize(text)) else { return }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
         case "applied":
-            if let url = body["url"] as? String, let on = body["on"] as? Bool {
-                markApplied(url, on)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { self.rebuildDashboard() }
-            }
+            // Stored exactly as the dashboard wrote it, so applied.json keys match the posting URLs.
+            guard let url = body["url"] as? String, Check.httpURL(url) != nil, known.urls.contains(url),
+                  let on = body["on"] as? Bool else { return }
+            onIO({ me in me.markApplied(url, on) }, then: { me in me.rebuildDashboard() })
         case "stage":
-            if let key = body["key"] as? String { setStage(key, body) }
+            guard let key = Check.key(body["key"]), let entry = known.entries[key] else { return }
+            let stage = body["stage"] as? String ?? "applied"
+            guard Check.stages.contains(stage) else { return }
+            let dueText = body["due"] as? String ?? ""
+            let due = Check.isoDay(dueText)
+            guard dueText.isEmpty || due != nil else { return }
+            let note = Check.oneLine(body["note"] as? String ?? "", max: 200)
+            setStage(key, entry: entry, stage: stage, dueText: due == nil ? "" : dueText, due: due, note: note)
         default:
             break
         }
+    }
+
+    /// Runs `work` on the serial I/O queue, then `then` back on the main thread.
+    func onIO(_ work: @escaping (AppDelegate) -> Void, then: ((AppDelegate) -> Void)? = nil) {
+        io.async { [weak self] in
+            guard let self = self else { return }
+            work(self)
+            if let then = then { DispatchQueue.main.async { [weak self] in if let self = self { then(self) } } }
+        }
+    }
+
+    /// The same advisory lock the Python tools take (common.file_lock -> data/.state.lock), so a Claude
+    /// run, a rebuild and a widget click never interleave read-modify-write cycles. Waits up to 10 s,
+    /// then goes ahead anyway rather than losing the click. Call on the I/O queue, never on main.
+    func withStateLock(_ body: () -> Void) {
+        try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+        let fd = Darwin.open(dataDir.appendingPathComponent(".state.lock").path, O_RDWR | O_CREAT, 0o644)
+        guard fd >= 0 else { body(); return }
+        defer { Darwin.close(fd) }
+        let deadline = Date().addingTimeInterval(10)
+        var locked = false
+        while !locked {
+            if cFlock(fd, LOCK_EX | LOCK_NB) == 0 { locked = true; break }
+            if Date() >= deadline { report("state lock busy for 10 s; writing anyway"); break }
+            usleep(100_000)
+        }
+        defer { if locked { _ = cFlock(fd, LOCK_UN) } }
+        body()
     }
 
     func readJSON(_ name: String) -> Any? {
@@ -307,48 +602,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     /// A link (or note) pasted into the widget: stored for Claude to research on its next check.
     func queueLink(_ text: String) {
-        var inbox = (readJSON("inbox.json") as? [[String: Any]]) ?? []
-        inbox.append(["id": String(UUID().uuidString.prefix(8)), "text": String(text.prefix(2000)),
-                      "added": stamp(), "status": "queued"])
-        writeJSON(inbox, "inbox.json")
-        rebuildDashboard()
+        let added = stamp()
+        onIO({ me in
+            me.withStateLock {
+                var inbox = (me.readJSON("inbox.json") as? [[String: Any]]) ?? []
+                inbox.append(["id": String(UUID().uuidString.prefix(8)), "text": text, "added": added, "status": "queued"])
+                me.writeJSON(inbox, "inbox.json")
+            }
+        }, then: { me in me.rebuildDashboard() })
     }
 
     /// "Start cold email" pressed on an opportunity page: queued for Claude to draft (never sent from here).
-    func queueMail(_ key: String, _ body: [String: Any]) {
-        var inbox = (readJSON("inbox.json") as? [[String: Any]]) ?? []
-        let waiting = inbox.contains { ($0["key"] as? String) == key && ($0["status"] as? String) != "done" }
-        if !waiting {
-            let company = body["company"] as? String ?? ""
-            let role = body["role"] as? String ?? ""
-            let email = body["email"] as? String ?? ""
-            inbox.append(["id": String(UUID().uuidString.prefix(8)), "type": "mail", "key": key,
-                          "company": company, "role": role, "email": email,
-                          "text": "Cold email: \(company) — \(role) → \(email)",
-                          "added": stamp(), "status": "queued"])
-            writeJSON(inbox, "inbox.json")
-        }
-        rebuildDashboard()
+    /// Only the key, the dashboard's own title and a format-checked address are stored.
+    func queueMail(_ key: String, title: String, email: String) {
+        let added = stamp()
+        let shown = Check.oneLine(title, max: 300)
+        onIO({ me in
+            me.withStateLock {
+                var inbox = (me.readJSON("inbox.json") as? [[String: Any]]) ?? []
+                let waiting = inbox.contains { ($0["key"] as? String) == key && ($0["status"] as? String) != "done" }
+                if waiting { return }
+                inbox.append(["id": String(UUID().uuidString.prefix(8)), "type": "mail", "key": key, "email": email,
+                              "text": "Cold email: \(shown)" + (email.isEmpty ? "" : " → \(email)"),
+                              "added": added, "status": "queued"])
+                me.writeJSON(inbox, "inbox.json")
+            }
+        }, then: { me in me.rebuildDashboard() })
     }
 
     /// Where an application stands (applied / assessment / interview / offer / rejected), with an optional deadline.
-    func setStage(_ key: String, _ body: [String: Any]) {
-        let stage = body["stage"] as? String ?? "applied"
-        let due = body["due"] as? String ?? ""
-        var stages = (readJSON("stages.json") as? [String: Any]) ?? [:]
-        stages[key] = ["stage": stage, "due": due, "note": String((body["note"] as? String ?? "").prefix(200)),
-                       "updated": stamp()]
-        writeJSON(stages, "stages.json")
-        if let url = body["url"] as? String, !url.isEmpty {
-            var applied = (readJSON("applied.json") as? [String: Any]) ?? [:]
-            if !(applied[url] is String) { applied[url] = String(stamp().prefix(10)) }
-            writeJSON(applied, "applied.json")
-        }
-        if !due.isEmpty, let date = isoDate(due), ["applied", "assessment", "interview"].contains(stage) {
-            addDeadlineReminder(key: key, title: body["title"] as? String ?? "Internship", stage: stage,
-                                due: date, dueText: due, link: body["url"] as? String ?? "")
-        }
-        rebuildDashboard()
+    /// URL and title come from the dashboard's own data for `key`, never from the page.
+    func setStage(_ key: String, entry: KnownDashboard.Entry, stage: String, dueText: String, due: Date?, note: String) {
+        let now = stamp()
+        let link = Check.httpURL(entry.url) != nil ? entry.url : ""
+        onIO({ me in
+            me.withStateLock {
+                var stages = (me.readJSON("stages.json") as? [String: Any]) ?? [:]
+                stages[key] = ["stage": stage, "due": dueText, "note": note, "updated": now]
+                me.writeJSON(stages, "stages.json")
+                if !link.isEmpty {
+                    var applied = (me.readJSON("applied.json") as? [String: Any]) ?? [:]
+                    if !(applied[link] is String) { applied[link] = String(now.prefix(10)) }
+                    me.writeJSON(applied, "applied.json")
+                }
+            }
+        }, then: { me in
+            if let date = due, ["applied", "assessment", "interview"].contains(stage) {
+                me.addDeadlineReminder(key: key, title: Check.oneLine(entry.title, max: 200), stage: stage,
+                                       due: date, dueText: dueText, link: link)
+            }
+            me.rebuildDashboard()
+        })
     }
 
     /// A dated step (assessment, interview) goes straight into Reminders so it reaches the phone.
@@ -360,8 +664,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         let reminder = EKReminder(eventStore: events)
         reminder.calendar = list
         reminder.title = "\(stage.capitalized) due: \(title)"
-        reminder.notes = link
-        if let url = URL(string: link) { reminder.url = url }
+        if let url = Check.httpURL(link) {
+            reminder.url = url
+            reminder.notes = url.absoluteString
+        }
         var parts = Calendar.current.dateComponents([.year, .month, .day], from: due)
         parts.hour = 9
         reminder.dueDateComponents = parts
@@ -376,23 +682,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         }
     }
 
+    /// Call on the I/O queue.
     func markApplied(_ url: String, _ on: Bool) {
-        var applied = (readJSON("applied.json") as? [String: Any]) ?? [:]
-        if on { applied[url] = String(stamp().prefix(10)) } else { applied[url] = false }
-        writeJSON(applied, "applied.json")
+        withStateLock {
+            var applied = (readJSON("applied.json") as? [String: Any]) ?? [:]
+            if on { applied[url] = String(stamp().prefix(10)) } else { applied[url] = false }
+            writeJSON(applied, "applied.json")
+        }
     }
 
-    func python() -> String {
-        let conda = "/opt/anaconda3/bin/python3"
-        return FileManager.default.isExecutableFile(atPath: conda) ? conda : "/usr/bin/python3"
-    }
-
+    /// Debounced: clicks within 300 ms share one rebuild. Only one build process runs at a time; a
+    /// request that arrives while one runs starts exactly one more when it finishes.
     func rebuildDashboard() {
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: python())
-        task.arguments = [root.appendingPathComponent("tools/build_dashboard.py").path]
-        task.terminationHandler = { [weak self] _ in DispatchQueue.main.async { self?.reload() } }
-        try? task.run()
+        rebuildWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.startBuild() }
+        rebuildWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
+    }
+
+    private func startBuild() {
+        if buildRunning { buildAgain = true; return }
+        guard rootLooksRight else { reload(); return }
+        buildRunning = true
+        let task = pythonProcess("tools/build_dashboard.py")
+        task.terminationHandler = { [weak self] proc in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.buildRunning = false
+                if proc.terminationStatus != 0 { self.report("dashboard build failed, exit \(proc.terminationStatus)") }
+                self.reload()
+                if self.buildAgain {
+                    self.buildAgain = false
+                    self.startBuild()
+                }
+            }
+        }
+        do { try task.run() } catch {
+            buildRunning = false
+            report("could not start \(pythonPath) for the dashboard build: \(error)")
+        }
     }
 
     // MARK: sweep schedule
@@ -419,13 +747,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     func runSweep() {
         guard !sweeping else { return }
+        guard rootLooksRight else { reload(); return }
         sweeping = true
         lastAttempt = Date()
         sweepMenuItem?.title = "Sweeping…"
-        let before = lastEntry()?["time"] as? String
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        task.arguments = [root.appendingPathComponent("tools/run_sweep.sh").path]
+        let task = sweepProcess()
         task.terminationHandler = { [weak self] proc in
             DispatchQueue.main.async {
                 guard let self = self else { return }
@@ -435,13 +761,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
                 // 75 = another sweep (a Claude run) already holds the lock; that is fine.
                 self.sweepFailed = code != 0 && code != 75
                 if self.sweepFailed { self.report("sweep failed with exit code \(code); see data/sweep.out") }
-                _ = before
                 self.reload()
             }
         }
         do { try task.run() } catch {
             sweeping = false
             sweepMenuItem?.title = "Sweep now"
+            report("could not start the sweep: \(error)")
         }
     }
 
@@ -581,8 +907,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         let reminder = EKReminder(eventStore: events)
         reminder.calendar = list
         reminder.title = "Apply: " + (item["title"] as? String ?? "internship")
-        reminder.notes = [item["subtitle"] as? String ?? "", item["url"] as? String ?? ""].joined(separator: "\n")
-        if let link = (item["url"] as? String).flatMap(URL.init(string:)) { reminder.url = link }
+        let link = Check.httpURL(item["url"])
+        reminder.notes = [item["subtitle"] as? String ?? "", link?.absoluteString ?? ""]
+            .filter { !$0.isEmpty }.joined(separator: "\n")
+        if let link = link { reminder.url = link }
         var due = Calendar.current.dateComponents([.year, .month, .day], from: Date().addingTimeInterval(24 * 3600))
         due.hour = 9
         reminder.dueDateComponents = due
@@ -611,13 +939,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         DispatchQueue.main.async {
             switch response.actionIdentifier {
             case "applied":
-                if !link.isEmpty { self.markApplied(link, true) }
                 self.mute(key)
-                self.rebuildDashboard()
+                if Check.httpURL(link) != nil {
+                    self.onIO({ me in me.markApplied(link, true) }, then: { me in me.rebuildDashboard() })
+                }
             case "skip":
                 self.mute(key)
             default:   // tapped the banner or chose "Open posting"
-                if let url = URL(string: link), ["http", "https"].contains(url.scheme ?? "") { NSWorkspace.shared.open(url) }
+                if let url = Check.httpURL(link) { NSWorkspace.shared.open(url) }
                 self.showWidget()
             }
             done()
@@ -631,8 +960,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     func headlessSweep(force: Bool) -> Int32 {
         let logURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/InternRadar.sweep.status")
         func note(_ text: String) { try? "\(Date()) \(text)\n".write(to: logURL, atomically: true, encoding: .utf8) }
-        guard FileManager.default.isReadableFile(atPath: root.appendingPathComponent("tools/run_sweep.sh").path) else {
-            note("cannot read the project folder (Desktop access not granted to Intern Radar?)")
+        guard rootLooksRight else {
+            note("no readable tools/run_sweep.sh in \(root.path): set RADAR_ROOT or the 'root' default, "
+                 + "or grant Intern Radar access to that folder")
             return 2
         }
         let age = Date().timeIntervalSince(lastSweep())
@@ -640,17 +970,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             note("not due: last sweep \(Int(age / 60)) min ago")
             return 0
         }
+        // The handler runs on its own serial queue and may fire more than once: the flag is guarded by a
+        // lock and the semaphore is signalled only for the first update.
         let gate = DispatchSemaphore(value: 0)
+        let lock = NSLock()
         var reachable = false
-        monitor.pathUpdateHandler = { path in reachable = path.status == .satisfied; gate.signal() }
-        monitor.start(queue: DispatchQueue.global(qos: .utility))
+        var signalled = false
+        monitor.pathUpdateHandler = { path in
+            lock.lock()
+            reachable = path.status == .satisfied
+            let first = !signalled
+            signalled = true
+            lock.unlock()
+            if first { gate.signal() }
+        }
+        monitor.start(queue: DispatchQueue(label: "local.internradar.netcheck"))
         _ = gate.wait(timeout: .now() + 8)
         monitor.cancel()
-        guard reachable else { note("offline; will try again"); return 0 }
+        lock.lock()
+        let isOnline = reachable
+        lock.unlock()
+        guard isOnline else { note("offline; will try again"); return 0 }
 
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        task.arguments = [root.appendingPathComponent("tools/run_sweep.sh").path]
+        let task = sweepProcess()
         do { try task.run() } catch { note("could not start the sweep: \(error)"); return 3 }
         task.waitUntilExit()
         let code = task.terminationStatus

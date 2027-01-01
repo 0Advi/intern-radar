@@ -1,5 +1,7 @@
 # Intern Radar
 
+[![ci](https://github.com/0Advi/intern-radar/actions/workflows/ci.yml/badge.svg)](https://github.com/0Advi/intern-radar/actions/workflows/ci.yml)
+
 Automation for a fresher's internship search in Bengaluru: it sweeps company job boards, triages
 postings with a cheap model tier, keeps a tracker of companies and contacts, prepares tailored cold
 emails as Gmail drafts (a human always presses Send), and surfaces everything in a small macOS desktop
@@ -33,7 +35,8 @@ tools/build_dashboard.py ──► dashboard/index.html ──► widget/InternR
 
 ## Setup
 
-Requirements: macOS, Python 3.9+ (standard library only), Xcode command-line tools for the widget.
+Requirements: Python 3.9+ (standard library only). macOS for the Keychain, launchd jobs and the widget
+(Xcode command-line tools, macOS 13+, Apple silicon or Intel); the Python core also runs on Linux.
 
 ```bash
 # 1. Your details (git-ignored)
@@ -46,7 +49,7 @@ python3 tools/llm.py --set-key deepseek     # or gemini / cerebras / openrouter;
 python3 tools/llm.py --check
 python3 tools/llm.py --selftest
 
-# 3. First sweep and dashboard
+# 3. First sweep and dashboard (set RADAR_PYTHON if python3 on PATH is not the one to use)
 zsh tools/run_sweep.sh
 python3 tools/build_dashboard.py
 
@@ -63,3 +66,52 @@ Everything personal is git-ignored: `profile.md`, `resume/base.json`, resume PDF
 `.env`. `profile.example.md` and `tracker.example.csv` show the expected shape. The Tier-1 privacy guard
 in `tools/llm.py` reads the owner's email addresses and phone number from those ignored files at runtime,
 so they never appear in code.
+
+Fill in the **Stipend floor** and **Conversion target** lines of `profile.md`: the sweep's stipend filter
+and the triage prompt read them from there, so your numbers never live in this public repo. Without them
+no stipend floor is applied.
+
+## Tests and CI
+
+```bash
+make test        # ~150 offline unit tests: python3 -m unittest discover -s tests -t . -v
+make selftest    # each tool's built-in --selftest
+make check       # both, plus a compile of every module (what CI runs)
+```
+
+The tests point every tool at a throw-away project folder (`RADAR_ROOT`) and fake every network call,
+so they never read your profile or touch `data/`. GitHub Actions (`.github/workflows/ci.yml`) runs them on
+Python 3.9–3.13, checks that no personal file, key, phone number, private address or search target is
+tracked, parses the shell scripts, and builds the universal widget app on macOS.
+
+## Security model
+
+Everything the page and the Claude runs see can come from strangers: scraped postings, a third-party
+feed, researched pages. So:
+
+- **Links:** only `http`/`https` (and `mailto` for apply links) survive, checked in Python before the
+  page is built and again in the page's JavaScript; the page has a nonce-based Content-Security-Policy and
+  inlined data cannot close its `<script>` tag.
+- **Widget bridge:** the Swift side accepts messages only from the dashboard's own main frame, checks
+  each message's type and fields, takes titles / URLs / addresses from the dashboard's data rather than
+  from the message, limits the clipboard to values the dashboard shows, and opens links in the browser
+  instead of inside the widget.
+- **Fetching:** pages fetched for triage and contact finding must be public `http(s)` addresses; `file://`,
+  localhost and private networks are refused, redirects included.
+- **Work lists:** scraped and model-written text reaches Claude as one-line fields inside
+  `BEGIN/END UNTRUSTED` fences, so a posting cannot pose as instructions.
+- **Cheap models:** text that mentions you (name variants, handles, addresses, phone digits) is refused
+  before it leaves the machine, and with no `profile.md` every call is refused. Facts must be quoted, and
+  each value must be backed by its quote.
+- **State:** JSON and CSV files are written atomically under a shared lock, with a `.bak` of the postings.
+
+## Project layout
+
+| Path | What |
+|---|---|
+| `tools/common.py` | shared helpers: paths, atomic JSON, file lock, HTTP with retries, URL safety |
+| `tools/*.py` | the sweep, triage, pre-check, outbox and dashboard tools |
+| `tests/` | unit tests (`tests/__init__.py` sets up the throw-away project folder) |
+| `widget/` | the macOS widget (`InternRadar.swift`) and its build script |
+| `docs/` | the playbook and the per-task briefs scheduled runs read |
+

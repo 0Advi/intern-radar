@@ -1,0 +1,11 @@
+[project]
+name = "intern-radar"
+version = "1.1.0"
+description = "Internship search automation: job-board sweeps, cheap-model triage, draft-only outreach, macOS widget"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []   # standard library only, on purpose
+
+[tool.ruff]
+target-version = "py39"
+line-length = 120

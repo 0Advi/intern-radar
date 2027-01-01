@@ -4,7 +4,7 @@
 - Company careers pages of tracked companies (re-check weekly)
 - LinkedIn Jobs + posts: "hiring interns", "SDE intern 2027", "backend intern Bengaluru", "PPO"
 - Wellfound (India, internship, engineering), YC Work at a Startup (India / remote)
-- Instahyre, Cutshort, Unstop, Internshala (filter stipend ≥ 40k — most listings fail this)
+- Instahyre, Cutshort, Unstop, Internshala (filter by the stipend floor in `profile.md` — most listings fail it)
 - X / LinkedIn posts by founders and engineering managers announcing intern hiring
 - Funding news (Entrackr, Inc42, YourStory, TechCrunch India): Series A–C companies usually hire soon after
 
@@ -17,7 +17,7 @@
 - `"hiring interns" "Python" OR "FastAPI" Bangalore`
 - `"AI engineer intern" OR "ML intern" India 2027`
 
-## Company pools likely to meet ₹40–50k stipend and ₹10–12 LPA+ PPO
+## Company pools likely to meet the stipend and conversion targets in `profile.md`
 Verify each before mailing; record the evidence.
 - Well-funded Indian product startups and unicorns (fintech, SaaS, devtools, logistics, commerce)
 - India engineering centres of global product companies
@@ -33,7 +33,7 @@ discuss threads. Service companies and mass recruiters rarely meet the bar; skip
 ## Sources the script already reads every sweep (do not repeat by hand)
 - Company boards in `tools/boards.json` (Greenhouse, Lever, Ashby, SmartRecruiters, Workday)
 - github.com/Sarthzk/internship-tracker `data/listings.json` — big companies on their own portals
-- Unstop public internship search, kept only when the stipend is ₹40k+ a month
+- Unstop public internship search, kept only when the stipend meets the profile's floor
 (Two other GitHub trackers listed here earlier were stale and have been dropped.)
 
 ## Not reachable by the script — the deep sweep's job

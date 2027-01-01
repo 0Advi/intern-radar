@@ -6,8 +6,9 @@ This folder is the workspace for a daily outreach routine. Read `profile.md` bef
 
 ## Goal
 Land a tech internship (SDE / backend / data / applied AI-ML) for a fresher, with:
-- stipend ≥ ₹40–50k/month
-- realistic conversion (PPO) to full time at ≥ ₹10–12 LPA
+- stipend at or above the "Stipend floor" in `profile.md`
+- realistic conversion (PPO) to full time at or above the "Conversion target" in `profile.md`
+  (both figures live only in the git-ignored profile, never in this public repo)
 - start: January 2027 (can join from the second week of December 2026); graduates July 2027
 - location: Bengaluru-based, hybrid
 
@@ -89,12 +90,15 @@ the bounce reason, record it in the tracker notes, and do not try other addresse
 ## Tools and the desktop widget
 - `zsh tools/run_sweep.sh` — one sweep, safe to run any time (a lock makes a second copy exit with 75):
   1. `tools/sweep_boards.py` reads every company board in `tools/boards.json` (Greenhouse, Lever, Ashby,
-     SmartRecruiters, Workday), the Sarthzk internship-tracker feed and Unstop (stipend ≥ ₹40k), and
+     SmartRecruiters, Workday), the Sarthzk internship-tracker feed and Unstop (stipend at or above the profile's floor), and
      writes `data/postings.json` and `data/sweep_log.json`. Each posting has a `bucket` (`match`, or
      `check` when the city or role is unclear), an `auto` pre-screen of its own text (`no` when it
      states a rule Aditya fails, e.g. another graduation year, Master's/PhD only, CGPA above the one in profile.md),
      `posted`, `deadline`, and the full `description`. A posting is `gone` after 3 sweeps without it.
      `--selftest` checks the filters; `--probe name1 name2` finds which ATS hosts a company.
+     Safety nets: a source whose response shape changes, or that was cut off by paging, or that suddenly
+     returns nothing, counts as unreadable and none of its postings gain a miss; if under half the
+     sources were read, no posting gains a miss. `postings.json` keeps a `.bak` of the previous sweep.
   2. `tools/fetch_details.py` fills in text for Workday / SmartRecruiters postings.
   3. `tools/build_dashboard.py` writes `dashboard/index.html` and `data/alerts.json`.
 - `widget/InternRadar.app` (source `widget/InternRadar.swift`, build with `widget/build.sh`, then
@@ -198,13 +202,20 @@ Whenever a sweep, a pasted link or a reply adds or changes an opportunity, write
   `tools/llm_config.json` (DeepSeek → Gemini → Cerebras → OpenRouter; skipped when no key, over the
   daily cap or failing). Results are cached in `data/llm_cache/`; calls are logged with `tier: 1` in
   `data/usage.jsonl`; `python3 tools/llm.py --usage` shows today's counts.
-- Privacy: `ask_json` refuses any text containing Aditya's name, contacts or project names. Never send
-  `profile.md`, the resume, emails or replies to Tier 1.
+- Privacy: `ask_json` refuses any text containing Aditya's name (with or without middle name/initial),
+  GitHub/LinkedIn handle, email addresses, phone number (matched by digits, any separators) or two of his
+  project names. The markers are built from `profile.md` / `resume/base.json` at run time; with no
+  `profile.md` every call is refused (set `RADAR_ALLOW_NO_PROFILE=1` only on a machine with no personal
+  data). The triage prompt carries no CGPA or graduation year: those hard fails are decided locally.
+  Never send `profile.md`, the resume, emails or replies to Tier 1.
 - Trust: every fact Tier 1 extracts must come with a verbatim quote; check it with `quote_ok(quote,
   source)` and drop the fact if it fails. Email addresses are taken from page text by Python
   (`tools/find_contacts.py`), never from model output. Tier 1 never decides what to apply to or
   email, and never writes text sent in Aditya's name.
-- Keys: environment, `.env` (see `.env.example`, chmod 600) or Keychain (`--set-key <provider>`).
+- Keys: environment, `.env` (see `.env.example`; ignored with a warning unless `chmod 600`) or Keychain
+  (`--set-key <provider>`: the `security` tool asks for the key itself, so it never appears in `ps`).
+- Cache entries expire after 30 days and are re-checked against the schema; `--usage` prunes old ones.
+  A provider that answers 429 is paused for its Retry-After; other 4xx move to the next provider.
   `python3 tools/llm.py --check` tests each provider; `--models <provider>` lists real model ids.
 
 ## Tier-1 triage and search (phase 4) — TRIAL MODE until `triage.py --compare` passes
@@ -212,8 +223,12 @@ Whenever a sweep, a pasted link or a reply adds or changes an opportunity, write
   plan ~1,000). New pages → `data/search_hits.json` (status new → carded). Skips job-board, LinkedIn,
   Naukri and Internshala pages. Needs a `tavily` key; does nothing without one.
 - `tools/triage.py --new`: one Tier-1 card per new board posting / search hit → `data/cards.json`.
-  Every field must quote the posting; unprovable fields are dropped. Tier 1 may only reject on a quoted
-  hard rule (graduation year, postgrad only, CGPA cut-off, not India). `--show` ranks cards; the
+  Every field must quote the posting (3+ words) and its value must be backed by that quote (numbers in a
+  stipend must appear in the quote); unprovable fields are dropped. Tier 1 may only propose "postgrad
+  only" / "not India" with a quote; graduation-year and CGPA rejects are computed locally from the
+  quoted batch / cgpa_min against `profile.md`. Model-written text is cut to one line, and the score is
+  capped at 5 unless location and stipend were both verified. A posting whose answer never validates is
+  recorded as `status: error` with a retry date instead of blocking the queue. `--show` ranks cards; the
   pre-check includes them. Runs inside `run_sweep.sh` after the boards; no keys = no cards.
 - Trial (now): cards are advisory. Claude still judges every role and writes details.json as before.
   After 3 days with keys, `python3 tools/triage.py --compare`: passes only if Tier 1 rejected no role
