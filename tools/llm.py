@@ -289,7 +289,7 @@ def _today():
 
 
 def _counts():
-    c = common.read_json(COUNTS, {})
+    c = common.read_json(COUNTS, {}, quarantine=True)
     if not isinstance(c, dict) or c.get("date") != _today():
         c = {"date": _today(), "requests": {}, "tokens": {}}
     c.setdefault("requests", {})
@@ -488,7 +488,7 @@ def cache_path(system, user_text, schema):
 
 
 def _cache_get(path, schema, now):
-    entry = common.read_json(path, None) if path.exists() else None
+    entry = common.read_json(path, None, quarantine=True) if path.exists() else None
     if not isinstance(entry, dict) or not isinstance(entry.get("result"), dict):
         return None
     try:

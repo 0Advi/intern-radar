@@ -61,9 +61,11 @@ def resume_pdf_name(variant=None, profile=None):
     return "_".join(parts) + ".pdf"
 
 
-def rows():
-    """(rows, header) from tracker.csv. Cells past the header (a stray comma) are dropped with a
-    warning; short rows get "" for the missing columns. Works for a tracker with only the header row."""
+def rows(strict=False):
+    """(rows, header) from tracker.csv. Short rows get "" for the missing columns. Cells past the header
+    (an unquoted comma, usually in notes) are dropped with a warning when only reading; with strict=True
+    (before a write) they raise ValueError, because saving would cut that row's text for good.
+    Works for a tracker with only the header row."""
     with open(TRACKER, newline="", encoding="utf-8") as f:
         reader = csv.DictReader(f)
         raw = list(reader)
@@ -71,7 +73,10 @@ def rows():
     out = []
     for i, r in enumerate(raw, start=2):
         if None in r:
-            print(f"  warning: tracker.csv line {i} has more cells than the header; extra cells dropped",
+            if strict:
+                raise ValueError(f"tracker.csv line {i} has more cells than the header (an unquoted comma?); "
+                                 "fix that line before anything is written")
+            print(f"  warning: tracker.csv line {i} has more cells than the header; extra cells ignored",
                   file=sys.stderr)
         out.append({k: (v if isinstance(v, str) else "") for k, v in r.items() if k is not None})
     return out, fields
@@ -155,6 +160,10 @@ def parse(path):
 def check(e, r):
     """Reasons this email must not become a Gmail draft (empty list = fine)."""
     why = []
+    if e["kind"] == "new" and r and attachment_for(r.get("resume_variant", "")) is None:
+        variant = r.get("resume_variant") if r.get("resume_variant") in VARIANTS else "backend"
+        why.append(f"resume PDF resume/{resume_pdf_name(variant)} not found — build it "
+                   f"(python3 resume/build.py {variant}) or check the Name line in profile.md")
     if not e["body"]:
         why.append("empty body")
     if e["kind"] == "new" and not e["subject"]:
@@ -214,7 +223,11 @@ def set_row(tid, note_add=None, **changes):
     each other's notes.
     """
     with file_lock():
-        r, fields = rows()
+        try:
+            r, fields = rows(strict=True)
+        except ValueError as e:
+            print(f"not saved: {e}")
+            return 1
         hit = [x for x in r if x.get("id") == str(tid)]
         if not hit:
             print(f"no tracker row {tid}")

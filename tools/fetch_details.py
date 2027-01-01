@@ -94,7 +94,7 @@ def main(argv=None):
             errors[url] = f"{type(e).__name__}: {e}"[:160]
             print(f"  no description for {url}: {errors[url]}")
     with file_lock(LOCK):
-        postings = read_json(POSTINGS, {})        # fresh copy: a sweep may have run while we fetched
+        postings = read_json(POSTINGS, {}, strict=True)   # fresh copy: a sweep may have run while we fetched
         fetched = 0
         for url, text in texts.items():
             p = postings.get(url)

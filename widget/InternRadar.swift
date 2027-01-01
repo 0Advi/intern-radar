@@ -84,9 +84,9 @@ enum Check {
         return String(collapsed.prefix(max))
     }
 
-    /// A key as the dashboard writes it: 1...300 characters, no control characters.
+    /// A key as the dashboard writes it (often a posting URL): 1...2000 characters, no control characters.
     static func key(_ value: Any?) -> String? {
-        guard let k = value as? String, !k.isEmpty, k.count <= 300,
+        guard let k = value as? String, !k.isEmpty, k.count <= 2000,
               !k.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return nil }
         return k
     }
@@ -95,7 +95,10 @@ enum Check {
     static func httpURL(_ value: Any?) -> URL? {
         guard let text = value as? String, text.count <= 2000,
               !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) || $0 == " " }),
-              let url = URL(string: text), let scheme = url.scheme?.lowercased(),
+              // Some board URLs carry characters (| [ ]) that URL(string:) rejects: encode them and retry.
+              let url = URL(string: text)
+                ?? text.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed).flatMap({ URL(string: $0) }),
+              let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https", let host = url.host, !host.isEmpty else { return nil }
         return url
     }
@@ -177,12 +180,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     var sweepScript: URL { root.appendingPathComponent("tools/run_sweep.sh") }
     var rootLooksRight: Bool { FileManager.default.isReadableFile(atPath: sweepScript.path) }
 
-    /// $RADAR_PYTHON, else the "python" user default, else python3 from PATH (run through /usr/bin/env).
+    /// $RADAR_PYTHON, else the "python" user default, else the first full Python install found
+    /// (Anaconda, Homebrew, python.org), else python3 from PATH (run through /usr/bin/env).
+    /// launchd's PATH only has /usr/bin, whose python3 is a stub when the command-line tools are missing.
     var pythonPath: String {
         let env = ProcessInfo.processInfo.environment["RADAR_PYTHON"] ?? ""
         let saved = defaults.string(forKey: "python") ?? ""
         for candidate in [env, saved] where !candidate.isEmpty && !candidate.contains("=") {
             return (candidate as NSString).expandingTildeInPath
+        }
+        for path in ["/opt/anaconda3/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3"]
+        where FileManager.default.isExecutableFile(atPath: path) {
+            return path
         }
         return "python3"
     }

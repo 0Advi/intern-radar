@@ -55,7 +55,7 @@ jobs:
           persist-credentials: false
       - name: No personal files are tracked
         run: |
-          if git ls-files | grep -E '^(profile\.md|tracker\.csv|\.env|resume/base\.json|data/|drafts/|dashboard/index\.html)|\.pdf$'; then
+          if git ls-files | grep -E '^(profile\.md|tracker\.csv|\.env|resume/base\.json|dashboard/index\.html)$|^(data|drafts)/|\.pdf$'; then
             echo "::error::a git-ignored personal file is tracked"; exit 1
           fi
       - name: No secrets, phone numbers or private email addresses in tracked files

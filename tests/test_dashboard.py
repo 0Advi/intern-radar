@@ -225,6 +225,14 @@ class DashboardTest(unittest.TestCase):
             r = subprocess.run(["node", "--check", str(f)], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
 
+    def test_save_button_is_handled_before_copy(self):
+        # The Save button shares the .copy style; the copy branch used to swallow its click.
+        code = bd.TEMPLATE
+        self.assertLess(code.index("closest('#savestage')"), code.index("closest('.copy')"))
+
+    def test_page_never_says_claude_sends(self):
+        self.assertNotIn("goes out", bd.TEMPLATE)
+
     # -- 5. atomic writes under the lock
     def test_concurrent_builds(self):
         write_json("data/postings.json", {f"{SAFE}{i}": posting(f"{SAFE}{i}", company=f"c{i}") for i in range(40)})

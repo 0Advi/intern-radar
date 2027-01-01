@@ -31,13 +31,19 @@ UA = "intern-radar/1.0 (+job-board-reader)"
 
 # ------------------------------------------------------------------------------------ JSON state
 
-def read_json(path, default, strict=False):
+def read_json(path, default, strict=False, quarantine=False):
     """Load JSON from `path`.
 
     Missing file -> `default`. A file that will not parse falls back to the `.bak` copy that write_json
-    keeps; with no usable backup it is set aside as `<name>.corrupt-<time>` and `default` is returned, so
-    one bad write never crashes every later run. With strict=True (config files that live in git) a
-    parse error raises instead, because renaming a tracked file would silently turn a source off.
+    keeps. With no usable backup:
+      - default: print a warning and return `default`, leaving the file untouched. Right for readers
+        and for files people or Claude edit by hand (details.json, inbox.json): one typo must not make
+        a later run move the file aside.
+      - quarantine=True: set the file aside as `<name>.corrupt-<time>` and return `default`. Only for
+        the tool that owns a machine-written file (the sweep's postings.json, the model counts), so one
+        bad write never crashes every later run.
+      - strict=True: raise. For config files in git, and before a read-modify-write of a hand-edited
+        file, so a broken file is never overwritten with an empty one.
     """
     path = Path(path)
     if not path.exists():
@@ -54,6 +60,9 @@ def read_json(path, default, strict=False):
         return value
     except (OSError, ValueError):
         pass
+    if not quarantine:
+        print(f"  warning: {path.name} is not valid JSON; ignored it (fix the file, it was left as is)")
+        return default
     bad = path.with_name(f"{path.name}.corrupt-{dt.datetime.now():%Y%m%d-%H%M%S}")
     with contextlib.suppress(OSError):
         path.rename(bad)

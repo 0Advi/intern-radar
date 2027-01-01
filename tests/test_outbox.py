@@ -58,6 +58,8 @@ class OutboxTest(unittest.TestCase):
         reset_root()
         write("profile.md", PROFILE)
         write("tracker.csv", TRACKER)
+        for variant in outbox.VARIANTS:                      # the resumes prepare() attaches
+            write(f"resume/{outbox.resume_pdf_name(variant)}", "%PDF-1.4 test")
         self.outbox = write("drafts/outbox/2027-01-01.md", OUTBOX)
         patcher = mock.patch.object(outbox, "rebuild_dashboard")
         self.rebuild = patcher.start()
@@ -127,16 +129,31 @@ class OutboxTest(unittest.TestCase):
         self.assertEqual(notes[0], "first note")
         self.assertEqual(sorted(notes[1:]), sorted(f"n{i}" for i in range(8)))
 
-    def test_stray_commas_do_not_break_saves(self):
-        write("tracker.csv", HEADER + "1,2026-12-01,Acme,,Intern,,,,,hr@acme.com,,,lead,,,,,,,,EXTRA,MORE\n"
-                                      "2,2026-12-01,Short\n")
+    def test_stray_commas_refuse_to_save(self):
+        # An unquoted comma would shift text into extra cells; saving would cut it for good.
+        text = HEADER + ("1,2026-12-01,Acme,,Intern,,,,,hr@acme.com,,,lead,,,,,,,met at fair, then,EXTRA\n"
+                         "2,2026-12-01,Short\n")
+        write("tracker.csv", text)
+        code, out = run(outbox.set_row, "2", status="closed")
+        self.assertEqual(code, 1)
+        self.assertIn("not saved", out)
+        self.assertEqual((ROOT / "tracker.csv").read_text(encoding="utf-8"), text)
+
+    def test_short_rows_still_save(self):
+        write("tracker.csv", HEADER + "2,2026-12-01,Short\n")
         code, _ = run(outbox.set_row, "2", status="closed")
         self.assertEqual(code, 0)
         t = self.tracker()
         self.assertEqual(t["2"]["status"], "closed")
         self.assertEqual(t["2"]["notes"], "")
-        self.assertNotIn("EXTRA", (ROOT / "tracker.csv").read_text(encoding="utf-8"))
         self.assertEqual((ROOT / "tracker.csv").read_text(encoding="utf-8").splitlines()[0] + "\n", HEADER)
+
+    def test_missing_resume_blocks_a_new_email(self):
+        (ROOT / "resume" / outbox.resume_pdf_name("backend")).unlink()
+        path = write("drafts/outbox/2027-01-01.md", OUTBOX)
+        code, out = run(outbox.prepare, str(path), {1})
+        self.assertNotIn('"create_draft"', out)
+        self.assertIn("resume PDF", out)
 
     def test_utf8_round_trip(self):
         write("tracker.csv", HEADER + "1,2026-12-01,Zürich Café,,Intern,,,Añá,,hr@cafe.ch,,,lead,,,,,,,₹ note\n")
@@ -173,6 +190,7 @@ class OutboxTest(unittest.TestCase):
         att = outbox.attachment_for("backend")
         self.assertEqual(att["filename"], "Test_Person_Resume.pdf")
         self.assertTrue(att["content"].endswith(str(pdf)))
+        (ROOT / "resume" / "Test_Person_Resume_data.pdf").unlink()
         self.assertIsNone(outbox.attachment_for("data"))
         import pathlib
         src = pathlib.Path(outbox.__file__).read_text(encoding="utf-8")

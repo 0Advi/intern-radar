@@ -92,3 +92,26 @@ class Precheck(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SetupWarnings(unittest.TestCase):
+    def setUp(self):
+        reset_root()
+
+    def test_missing_targets_and_readable_env_are_reported(self):
+        import os
+        write("profile.md", "- **Name:** Test Person\n- **CGPA:** 7.9\n")
+        env = write(".env", "DEEPSEEK_API_KEY=x\n")
+        os.chmod(env, 0o644)
+        code, out = run("--task", "daily")
+        self.assertEqual(code, 0)
+        self.assertIn("Setup warnings", out)
+        self.assertIn("Stipend floor", out)
+        self.assertIn("chmod 600", out)
+
+    def test_complete_setup_has_no_warnings(self):
+        import os
+        from tests import PROFILE
+        write("profile.md", PROFILE)
+        os.chmod(write(".env", "DEEPSEEK_API_KEY=x\n"), 0o600)
+        self.assertEqual(precheck.setup_warnings(), [])

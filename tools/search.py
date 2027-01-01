@@ -95,7 +95,7 @@ def run(force=False, get=None):
             print(f"  query failed ({type(e).__name__}): {q}")
     state["last_run"] = dt.datetime.now().isoformat(timespec="minutes")
     with file_lock(LOCK):
-        hits = read_json(HITS, {})                  # fresh copy: triage may have updated statuses meanwhile
+        hits = read_json(HITS, {}, quarantine=True)   # fresh copy: triage may have updated statuses meanwhile
         added = 0
         for url, h in found.items():
             if url not in hits:

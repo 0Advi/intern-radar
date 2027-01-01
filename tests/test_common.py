@@ -82,9 +82,16 @@ class ReadWriteJson(unittest.TestCase):
         self.path.with_name("state.json.bak").write_text('{"ok": true}', encoding="utf-8")
         self.assertEqual(self.quiet(common.read_json, self.path, {}), {"ok": True})
 
-    def test_corrupt_without_bak_is_set_aside(self):
+    def test_corrupt_is_left_alone_by_default(self):
+        # A reader must never move a hand-edited file (details.json, inbox.json) aside over one typo.
         self.path.write_text("{not json", encoding="utf-8")
         self.assertEqual(self.quiet(common.read_json, self.path, []), [])
+        self.assertEqual(self.path.read_text(encoding="utf-8"), "{not json")
+        self.assertEqual(list(self.path.parent.glob("state.json.corrupt-*")), [])
+
+    def test_corrupt_without_bak_is_set_aside_when_quarantining(self):
+        self.path.write_text("{not json", encoding="utf-8")
+        self.assertEqual(self.quiet(common.read_json, self.path, [], quarantine=True), [])
         self.assertFalse(self.path.exists())
         self.assertEqual(len(list(self.path.parent.glob("state.json.corrupt-*"))), 1)
 

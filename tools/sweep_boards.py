@@ -731,16 +731,18 @@ def main(argv=None):
     except ValueError as e:
         print(f"error: {BOARDS} is not valid ({one_line(e, 200)}). Fix it; nothing was swept.", file=sys.stderr)
         return 2
+    if candidate.targets().get("stipend_floor") is None:
+        print('  note: profile.md has no "**Stipend floor:**" line, so Unstop listings are kept at any pay')
     jobs = [(k, t) for k in FETCH for t in list(boards.get(k, [])) + BUILT_IN.get(k, [])]
     with ThreadPoolExecutor(6) as ex:
         results = list(ex.map(lambda a: sweep(*a), jobs))
     now = dt.datetime.now().isoformat(timespec="minutes")
 
     with file_lock(LOCK):
-        store = read_json(POSTINGS, {})
+        store = read_json(POSTINGS, {}, quarantine=True)
         current, new, failed, breaker = update_store(store, jobs, results, now)
         write_json(POSTINGS, store, backup=True)
-        log = read_json(LOG, [])
+        log = read_json(LOG, [], quarantine=True)
         log.append({"time": now, "boards": len(jobs), "read": len(jobs) - len(failed),
                     "matches": sum(1 for h in current if h["bucket"] == "match"),
                     "check": sum(1 for h in current if h["bucket"] == "check"),

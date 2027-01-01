@@ -920,7 +920,7 @@ function mailBlock(o){
   if (dr) return `<div class="block"><h3>Cold email draft</h3><dl><dt>To</dt><dd>${esc(dr.to)}</dd><dt>Subject</dt><dd>${esc(dr.subject)}</dd></dl>` +
       `<pre class="draft">${esc(dr.body)}</pre><div class="person" style="border:0;padding:0"><div class="line"><span class="fine">Waiting for your go-ahead</span>` +
       `<button class="copy" data-copy="${esc(dr.body)}">Copy text</button></div></div>` +
-      `<p class="fine">Tell Claude “send the ${esc(o.company)} email” and it goes out from your outreach Gmail. Nothing is sent before that.</p></div>`;
+      `<p class="fine">Tell Claude “draft the ${esc(o.company)} email” and it appears in your outreach Gmail’s Drafts for you to check and send. Claude never sends it.</p></div>`;
   if (o.mailReq) return `<div class="block"><h3>Cold email</h3><p class="fit">Requested ${rel(new Date(o.mailReq))}. Claude drafts it on its next check (hourly while the Claude app is open) and shows the text here for your approval.</p></div>`;
   if (o.mailTo) return `<div class="block"><h3>Cold email</h3><button class="btn mailgo" data-key="${esc(o.key)}"><span>Start cold email to ${esc(o.mailTo)}</span><span>✉</span></button>` +
       `<p class="fine">Claude researches the company, writes a tailored email and shows it here. It is sent from your outreach Gmail once you approve it in Claude.</p></div>`;
@@ -948,6 +948,8 @@ document.querySelector('.tab[data-tab=mail]').addEventListener('click', () => se
 // Already on the Emailed tab: count it as seen once you move the pointer over the widget.
 document.addEventListener('mousemove', function seenOnHover(){ if (onMail()) { setTimeout(markSeen, 2500); document.removeEventListener('mousemove', seenOnHover); } });
 document.addEventListener('click', e => {
+  // Save shares the .copy button style, so it must be handled before the copy branch.
+  if (e.target.closest('#savestage')) { sendStage(); return; }
   const copy = e.target.closest('.copy');
   if (copy) {
     const text = copy.dataset.copy;
@@ -957,7 +959,6 @@ document.addEventListener('click', e => {
   if (e.target.closest('.banner .x')) { markSeen(); return; }
   const chip = e.target.closest('.chip');
   if (chip) { document.querySelectorAll('#app .chip').forEach(c => c.classList.toggle('on', c === chip)); sendStage(); return; }
-  if (e.target.closest('#savestage')) { sendStage(); return; }
   const mark = e.target.closest('.markapplied');
   if (mark) {
     const o = DATA[mark.dataset.key];

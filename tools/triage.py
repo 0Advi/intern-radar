@@ -254,9 +254,10 @@ def _is_card(c):
 
 
 def _update(path, fn):
-    """Read-modify-write a JSON state file under the shared lock, atomically."""
+    """Read-modify-write a JSON state file under the shared lock, atomically. A file that will not parse
+    raises instead of being replaced (details.json is edited by hand)."""
     with common.file_lock(LOCK):
-        value = common.read_json(path, {})
+        value = common.read_json(path, {}, strict=True)
         fn(value)
         common.write_json(path, value)
 
