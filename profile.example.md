@@ -5,6 +5,8 @@ here (and in `resume/base.json`) may be claimed in emails.
 
 - **Name:** Your Name
 - **Degree:** B.Tech CS, Your College, graduating <month year> (CGPA x.xx/10)
+- **CGPA:** x.xx   (the filters read this; keep it current)
+- **Graduation year:** <year>   (the filters read this)
 - **GitHub:** github.com/<you>
 - **Phone / personal email:** <phone> | <you>@example.com
 - **Outreach Gmail:** <outreach-address>@example.com

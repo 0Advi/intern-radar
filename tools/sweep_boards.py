@@ -34,8 +34,8 @@ DATA = HERE.parent / "data"
 POSTINGS = DATA / "postings.json"
 LOG = DATA / "sweep_log.json"
 GONE_AFTER = 3            # consecutive successful reads without the posting before it counts as closed
-CGPA = 8.38               # Aditya's CGPA, for cut-off checks
-GRAD_YEAR = 2027
+sys.path.insert(0, str(HERE))
+from candidate import CGPA, GRAD_YEAR  # noqa: E402  (read from the git-ignored profile.md)
 
 # ---------------------------------------------------------------- filters
 
@@ -90,6 +90,31 @@ def plain(text):
     return re.sub(r"\n\s*\n+", "\n", text).strip()
 
 
+YEAR = r"20[2-3]\d"
+# Words that tie a year to graduation. A year counts when it is in the same clause, just before or after.
+GRAD_WORD = re.compile(r"graduat\w*|\bbatch(?:es)?\b|pass[\s-]?outs?|passing\s+out|\bpassing\b|\bclass\s+of\b", re.I)
+# "between 2025 and 2027", "2025-2027", "2025 to 2027": every year in between is allowed.
+YEAR_RANGE = re.compile(rf"between\s+({YEAR})\s+and\s+({YEAR})|({YEAR})\s*(?:-|–|—|to|through|till|until)\s*({YEAR})", re.I)
+
+
+def grad_years(low):
+    """Graduation years a posting allows, from every clause that ties years to graduating."""
+    years = set()
+    for m in GRAD_WORD.finditer(low):
+        start = max(0, m.start() - 30)
+        end = min(len(low), m.end() + 70)
+        before, after = low[start:m.start()], low[m.end():end]
+        before = re.split(r"[.;\n]", before)[-1]          # stay inside the same clause
+        after = re.split(r"[.;\n]", after)[0]
+        window = f"{before} {after}"
+        for r in YEAR_RANGE.finditer(window):
+            a, b = sorted(int(y) for y in r.groups() if y)
+            if b - a <= 6:
+                years.update(range(a, b + 1))
+        years.update(int(y) for y in re.findall(YEAR, window))
+    return years
+
+
 def screen(title, text):
     """Cheap eligibility pre-screen of a posting's own words. Returns {'verdict', 'reasons', 'stipend'}.
 
@@ -99,18 +124,15 @@ def screen(title, text):
     low = blob.lower()
     reasons, verdict = [], "ok"
 
-    years = set()
-    for m in re.finditer(r"graduat\w*\s+(?:in|by|during|year)?\s*(?:of\s+)?(?:\w+\s+)?(20[2-3]\d)", low):
-        years.add(int(m.group(1)))
-    for m in re.finditer(r"(20[2-3]\d)\s*(?:batch|graduat\w+|pass[\s-]?outs?|passing)", low):
-        years.add(int(m.group(1)))
-    for m in re.finditer(r"(?:batch|class)\s+(?:of\s+)?(20[2-3]\d)", low):
-        years.add(int(m.group(1)))
-    if years and GRAD_YEAR not in years:
+    years = grad_years(low)
+    if years and GRAD_YEAR and GRAD_YEAR not in years:
         verdict = "no"
         reasons.append("asks for " + "/".join(str(y) for y in sorted(years)) + f" graduates (you are {GRAD_YEAR})")
-    elif GRAD_YEAR in years:
+    elif years and GRAD_YEAR in years:
         reasons.append(f"open to {GRAD_YEAR} graduates")
+    elif years:
+        reasons.append("asks for " + "/".join(str(y) for y in sorted(years)) +
+                       " graduates (add your graduation year to profile.md)")
 
     wants_pg = re.search(r"\bph\.?\s?d\b|doctoral|\bm\.?\s?tech\b|\bm\.\s?s\.?(?=\W)|master'?s", low)
     wants_ug = re.search(r"bachelor|\bb\.?\s?tech\b|\bb\.e\b|undergrad", low)   # not a bare "be"
@@ -121,7 +143,11 @@ def screen(title, text):
     for m in re.finditer(r"cgpa\s*(?:of|:|-|>=|≥|above|minimum)?\s*(\d(?:\.\d+)?)|(\d(?:\.\d+)?)\s*(?:\+|and above|or above)?\s*cgpa", low):
         cut = float(m.group(1) or m.group(2))
         if 5 <= cut <= 10:
-            if cut > CGPA:
+            if CGPA is None:
+                if verdict == "ok":
+                    verdict = "check"
+                reasons.append(f"CGPA cut-off {cut} (add your CGPA to profile.md)")
+            elif cut > CGPA:
                 verdict = "no"
                 reasons.append(f"CGPA cut-off {cut} is above yours ({CGPA})")
             else:
@@ -360,6 +386,8 @@ def probe(names):
 
 
 def selftest():
+    global CGPA, GRAD_YEAR
+    CGPA, GRAD_YEAR = 8.6, 2027   # fixed test values, so the checks do not depend on profile.md
     keep = ["Software Engineer Intern - Salesforce Platform", "Software Engineering Intern, Design Systems",
             "Software Engineer Intern (Finance Engineering)", "Business Intelligence Engineer Intern",
             "SDE Intern - Content Platform", "Software Engineer Intern (University Recruiting)",
@@ -384,13 +412,30 @@ def selftest():
              ("x", "minimum CGPA of 9.0 required", "no"),
              ("x", "degree from a Tier 1 college", "check"),
              ("x", "Candidate graduated or graduating in 2025", "no"),
-             ("x", "Currently pursuing a PhD in Computer Science; you will be part of the team", "no")]
+             ("x", "Currently pursuing a PhD in Computer Science; you will be part of the team", "no"),
+             ("x", "Open to students graduating between 2025 and 2027", "ok"),
+             ("x", "Eligibility: graduating in 2026 or 2027", "ok"),
+             ("x", "Batch: 2026/2027", "ok"),
+             ("x", "2025-2027 batch students can apply", "ok"),
+             ("x", "Final year students (2027 batch)", "ok"),
+             ("x", "Open to 2025 and 2026 batches only", "no"),
+             ("x", "Graduating between 2028 and 2029", "no"),
+             ("x", "Founded in 2019. We hire 2027 graduates for our January 2027 cohort.", "ok"),
+             ("x", "CGPA 8.5 and above", "ok"),
+             ("x", "CGPA 8.8 and above", "no")]
     bad += [f"screen {t!r} -> {screen(a, t)['verdict']}" for a, t, want in cases if screen(a, t)["verdict"] != want]
     print("selftest:", "all filters behave" if not bad else f"{len(bad)} FAILED: {bad}")
     return 1 if bad else 0
 
 
 def main():
+    unknown = [a for a in sys.argv[1:] if a.startswith("-") and a not in ("--all", "--probe", "--selftest")]
+    if unknown or "--help" in sys.argv[1:] or "-h" in sys.argv[1:]:
+        print(__doc__)
+        if unknown and not {"--help", "-h"} & set(unknown):
+            print("unknown option: " + " ".join(unknown))
+            return 2
+        return 0
     if "--probe" in sys.argv:
         return probe(sys.argv[sys.argv.index("--probe") + 1:])
     if "--selftest" in sys.argv:

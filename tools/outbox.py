@@ -30,8 +30,9 @@ HEAD = re.compile(r"^## (\d+)\. (.+?) — (\S+@\S+?)\s*(?:\((.+?)\))?\s*$")
 
 def rows():
     with open(TRACKER, newline="") as f:
-        r = list(csv.DictReader(f))
-    return r, list(r[0].keys())
+        reader = csv.DictReader(f)
+        r = list(reader)
+    return r, list(reader.fieldnames or [])   # works for a fresh tracker with only the header row
 
 
 def save(r, fields):

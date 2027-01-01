@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tier-1 model client: cheap / free OpenAI-compatible APIs for bulk work on PUBLIC text.
 
-Providers are tried in the order of tools/llm_config.json (DeepSeek → Gemini → Cerebras → OpenRouter);
+Providers are tried in the order of tools/llm_config.json;
 a provider without a key, over its daily cap, or failing is skipped. Claude stays the expert tier: this
 client never receives Aditya's profile, resume or emails (see `public_text_only`).
 
@@ -40,9 +40,11 @@ CACHE = DATA / "llm_cache"
 COUNTS = DATA / "llm_counts.json"
 USAGE = DATA / "usage.jsonl"
 
-# Words that mean the text is about Aditya rather than a public posting. If any appear, refuse to send.
-PRIVATE_MARKERS = [r"Aditya Kumar Singh", r"github\.com/0Advi", r"RetailExpansion", r"BioVeritas",
-                   r"Faultline", r"SkyWay"]
+# Words that mean the text is about Aditya rather than a public posting.
+# One personal marker (name, GitHub, email, phone) is enough to refuse. Project names are ordinary words
+# that public postings use too ("Skyway", "Faultline"), so they refuse only when two different ones appear.
+PRIVATE_MARKERS = [r"Aditya Kumar Singh", r"github\.com/0Advi"]
+PROJECT_MARKERS = [r"\bRetailExpansion\b", r"\bBioVeritas\b", r"\bFaultline\b", r"\bSkyWay\b"]
 
 
 def _personal_markers():
@@ -67,6 +69,10 @@ PRIVATE_MARKERS += [m for m in dict.fromkeys(_personal_markers()) if m not in PR
 
 class LLMError(RuntimeError):
     pass
+
+
+class PrivateTextError(LLMError):
+    """The text looks like it is about Aditya: skip this one item, the provider is fine."""
 
 
 # ------------------------------------------------------------------------------------------ keys
@@ -161,7 +167,11 @@ def public_text_only(*texts):
     blob = "\n".join(t for t in texts if t)
     for pat in PRIVATE_MARKERS:
         if re.search(pat, blob, re.I):
-            raise LLMError(f"refused: text contains personal details ({pat}); keep this for Claude")
+            raise PrivateTextError(f"refused: text contains personal details ({pat}); keep this for Claude")
+    projects = [pat for pat in PROJECT_MARKERS if re.search(pat, blob, re.I)]
+    if len(projects) >= 2:
+        raise PrivateTextError(f"refused: text names several of Aditya's projects ({', '.join(projects)}); "
+                               "keep this for Claude")
 
 
 def check_schema(obj, schema, path=""):
@@ -305,7 +315,9 @@ def check():
                            schema={"ok": bool}, task="check", providers=[p], cache=False)
             print(f"{p['name']:<11} {'yes':<5} OK ({p['model']})")
         except LLMError as e:
-            print(f"{p['name']:<11} {'yes':<5} FAILED: {str(e)[:150]}")
+            hint = "  (404: the model id may be wrong; list real ids with --models " + p["name"] + ")" \
+                if "HTTP 404" in str(e) else ""
+            print(f"{p['name']:<11} {'yes':<5} FAILED: {str(e)[:150]}{hint}")
 
 
 def models(name):
@@ -365,6 +377,16 @@ def selftest():
         bad.append("privacy guard did not refuse")
     except LLMError:
         pass
+    try:
+        ask_json("sys", "BioVeritas and Faultline are on the resume", {"role": str}, "t", provs)
+        bad.append("privacy guard did not refuse two project names")
+    except PrivateTextError:
+        pass
+    for public in ("Skyway Logistics is hiring an SDE intern in Bengaluru", "Join our Faultline detection team"):
+        try:
+            public_text_only(public)
+        except LLMError:
+            bad.append(f"privacy guard refused a public posting: {public}")
     if check_schema({"a": 1, "b": [{"c": "x"}]}, {"a": int, "b": [{"c": str}]}):
         bad.append("schema false negative")
     if not check_schema({"a": "1"}, {"a": int, "z": str}):
