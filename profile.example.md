@@ -13,7 +13,8 @@ here (and in `resume/base.json`) may be claimed in emails.
 
 ## Targets
 - Role: SDE / backend / data / applied AI-ML / platform intern
-- Stipend ≥ <amount> per month; full-time conversion ≥ <amount>
+- **Stipend floor:** <rupees a month, e.g. 30000>   (the sweep and triage read this line)
+- **Conversion target:** <LPA, e.g. 8 LPA>          (full-time offer wanted after the internship)
 - Availability: <start month>, <duration>
 - Location: <city>, hybrid or on-site
 

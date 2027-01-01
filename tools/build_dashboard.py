@@ -13,21 +13,29 @@ Inputs
   data/stages.json        where each application stands (key -> {stage, due, note, updated})
 Outputs
   dashboard/index.html    the page the desktop widget shows; every opportunity is one entry in DATA
-  data/alerts.json        what needs Aditya's attention; the widget turns it into the menu-bar count,
-                          notifications, the morning digest and Reminders
+  data/alerts.json        what needs the candidate's attention; the widget turns it into the menu-bar
+                          count, notifications, the morning digest and Reminders
+
+Everything read here is untrusted: postings come from third-party feeds, details.json from model-written
+web research, the tracker from hand edits. So every URL passes an http(s) allow-list (common.safe_url),
+every value that reaches a class attribute is allow-listed, all text is HTML-escaped, the inline JSON
+cannot close its <script>, and the page runs under a nonce-based Content-Security-Policy.
 """
 import csv
 import datetime as dt
 import html
 import json
-import os
 import re
+import secrets
+import sys
 from pathlib import Path
 from urllib.parse import quote
 
-ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from common import DATA, ROOT, file_lock, safe_url, write_json, write_text  # noqa: E402
+
 OUT = ROOT / "dashboard" / "index.html"
-ALERTS = ROOT / "data" / "alerts.json"
+ALERTS = DATA / "alerts.json"
 SWEEP_EVERY_H = 5
 
 NAMES = {"gehc": "GE HealthCare", "hpe": "HPE", "fmr": "Fidelity", "ms": "Morgan Stanley",
@@ -38,6 +46,8 @@ NAMES = {"gehc": "GE HealthCare", "hpe": "HPE", "fmr": "Fidelity", "ms": "Morgan
          "highradius": "HighRadius", "pocketfm": "Pocket FM", "nvidia": "NVIDIA", "imc": "IMC"}
 MAIL_LABEL = {"sent": "Sent", "followed_up": "Followed up", "replied": "Replied", "bounced": "Bounced",
               "closed": "Closed", "drafted": "Draft waiting", "lead": "Email route found"}
+# Every tracker status CLAUDE.md defines; anything else is shown as "unknown".
+STATUSES = set(MAIL_LABEL) | {"form_only", "do_not_contact"}
 VERDICT = {"strong": ("Strong match", "replied", 0), "good": ("Good match", "sent", 1),
            "possible": ("Possible", "apply", 2), "unknown": ("Unchecked", "", 3),
            "weak": ("Weak match", "", 5), "no": ("Not a fit", "bounced", 6)}
@@ -47,9 +57,35 @@ STAGES = [("offer", "Offer", "replied"), ("interview", "Interview", "replied"), 
 STAGE = {k: (label, cls, i) for i, (k, label, cls) in enumerate(STAGES)}
 AUTO = {"no": ("Likely not eligible", "bounced", 6), "check": ("Check eligibility", "apply", 3),
         "ok": ("Unreviewed", "", 3)}
+# The only values that may ever appear in a class="pill ..." attribute.
+PILL_CLASSES = {"", "sent", "followed_up", "lead", "replied", "bounced", "apply", "drafted", "unknown"}
+TRACKER_FIELDS = ("id", "date_added", "company", "website", "role", "source_url", "comp_evidence", "contact_name",
+                  "contact_title", "contact_email", "contact_source", "resume_variant", "status", "date_sent",
+                  "followup1_date", "followup2_date", "reply_date", "reply_summary", "next_action", "notes")
+EMAIL = re.compile(r"[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]{1,190}\.[A-Za-z]{2,24}")
+
+
+def s(x):
+    """A string, whatever the JSON held (numbers kept, None/lists/dicts -> "")."""
+    if isinstance(x, str):
+        return x
+    if isinstance(x, (int, float)) and not isinstance(x, bool):
+        return str(x)
+    return ""
+
+
+def pill_cls(c):
+    c = s(c)
+    return c if c in PILL_CLASSES else ""
+
+
+def email_or_blank(e):
+    e = s(e).strip()
+    return e if EMAIL.fullmatch(e) else ""
 
 
 def nice(company):
+    company = s(company)
     return NAMES.get(company) or (company if any(c.isupper() for c in company) else company.title())
 
 
@@ -58,21 +94,91 @@ def key_of(company):
 
 
 def load(name, default):
+    """Read data/<name>; a missing, unreadable or wrongly shaped file gives `default` (never crashes)."""
     try:
-        return json.loads((ROOT / "data" / name).read_text())
+        value = json.loads((DATA / name).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return default
+    return value if isinstance(value, type(default)) else default
 
 
-def write_atomic(path, text):
-    path.parent.mkdir(exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+def read_tracker(path=None):
+    """tracker.csv as a list of dicts with every known column present as a string; [] if missing.
+
+    Stray commas give a None key (extra cells) or None values (short rows); both are normalised away.
+    """
+    try:
+        with open(path or ROOT / "tracker.csv", newline="", encoding="utf-8") as f:
+            raw = list(csv.DictReader(f))
+    except OSError:
+        return []
+    out = []
+    for r in raw:
+        row = {k: s(v) for k, v in r.items() if k is not None}
+        for k in TRACKER_FIELDS:
+            row.setdefault(k, "")
+        out.append(row)
+    return out
 
 
-def esc(s):
-    return html.escape(str(s or ""))
+def esc(x):
+    return html.escape(s(x))
+
+
+def script_json(value):
+    """JSON that is safe inside an HTML <script> element and as a JS expression.
+
+    <, > and & become \\u003c / \\u003e / \\u0026, so neither "</script>" nor "<!--" can end or alter
+    the element; U+2028/U+2029 are escaped because older JS engines treat them as line breaks.
+    """
+    text = json.dumps(value, ensure_ascii=False)
+    for ch, rep in (("<", "\\u003c"), (">", "\\u003e"), ("&", "\\u0026"),
+                    ("\u2028", "\\u2028"), ("\u2029", "\\u2029")):
+        text = text.replace(ch, rep)
+    return text
+
+
+def clean_link(item, mail=False):
+    """{"label", "url", "note"} with a safe URL, or None when the URL is not allowed."""
+    if not isinstance(item, dict):
+        return None
+    url = safe_url(s(item.get("url")), ("http", "https", "mailto") if mail else ("http", "https"))
+    if not url:
+        return None
+    return {"label": s(item.get("label")) or "Link", "url": url, "note": s(item.get("note"))}
+
+
+def clean_details(d):
+    """A copy of one details.json record with every URL checked and every shape normalised."""
+    if not isinstance(d, dict) or not d:
+        return {}
+    d = dict(d)
+    # "Where to apply" may hold a hiring-mailbox link, so mailto: is allowed there and only there.
+    apply = d.get("apply") if isinstance(d.get("apply"), list) else []
+    d["apply"] = [x for x in (clean_link(a, mail=True) for a in apply) if x]
+    contacts = []
+    for c in d.get("contacts") if isinstance(d.get("contacts"), list) else []:
+        if isinstance(c, dict):
+            contacts.append({"name": s(c.get("name")), "url": safe_url(s(c.get("url"))),
+                             "email": email_or_blank(c.get("email")), "note": s(c.get("note"))})
+    d["contacts"] = contacts
+    comp = d.get("company") if isinstance(d.get("company"), dict) else {}
+    d["company"] = {"about": s(comp.get("about")), "website": safe_url(s(comp.get("website"))),
+                    "linkedin": safe_url(s(comp.get("linkedin")))}
+    d["sources"] = [u for u in (safe_url(s(x)) for x in (d.get("sources") if isinstance(d.get("sources"), list) else [])) if u]
+    facts = d.get("facts") if isinstance(d.get("facts"), dict) else {}
+    d["facts"] = {s(k): s(v) for k, v in facts.items() if s(v)}
+    dr = d.get("draft")
+    if isinstance(dr, dict):
+        d["draft"] = {"to": email_or_blank(dr.get("to")) or s(dr.get("to"))[:200], "subject": s(dr.get("subject")),
+                      "body": s(dr.get("body"))}
+    else:
+        d.pop("draft", None)
+    for k in ("fit", "contact_note", "researched"):
+        d[k] = s(d.get(k))
+    d["mail_to"] = email_or_blank(d.get("mail_to"))
+    d["verdict"] = s(d.get("verdict")) if s(d.get("verdict")) in VERDICT else "unknown"
+    return d
 
 
 def reply_verdict(r):
@@ -87,9 +193,9 @@ def reply_verdict(r):
 
 def search_links(company):
     """Search links that always work, for finding the role and the people hiring for it."""
-    name = re.sub(r"\s*\(.*?\)", "", company).strip()
+    name = re.sub(r"\s*\(.*?\)", "", s(company)).strip()
     q = quote(name)
-    return [
+    links = [
         {"label": "LinkedIn jobs: " + name + " interns in Bengaluru",
          "url": f"https://www.linkedin.com/jobs/search/?keywords={q}%20intern&location=Bengaluru"},
         {"label": "LinkedIn people: recruiters at " + name,
@@ -101,31 +207,52 @@ def search_links(company):
         {"label": "Web search: " + name + " internship 2027 Bangalore",
          "url": f"https://www.google.com/search?q={q}+internship+2027+Bangalore+apply"},
     ]
+    return [x for x in (clean_link(l) for l in links) if x]
 
 
 def when(stamp):
     return f'<time data-t="{esc(stamp)}"></time>' if stamp else ""
 
 
-def is_date(s):
-    return bool(re.match(r"\d{4}-\d\d-\d\d", s or ""))
+def is_date(x):
+    """True for a string that starts with a real calendar date (YYYY-MM-DD)."""
+    x = s(x)
+    if not re.match(r"\d{4}-\d\d-\d\d", x):
+        return False
+    try:
+        dt.date.fromisoformat(x[:10])
+    except ValueError:
+        return False
+    return True
+
+
+def short_day(iso):
+    d = dt.date.fromisoformat(iso[:10])
+    return f"{d.day} {d:%b}"
 
 
 def build():
+    """Rebuild both outputs. Concurrent rebuilds (widget clicks, sweeps, Claude runs) take turns."""
+    with file_lock():
+        _build()
+
+
+def _build():
     now = dt.datetime.now()
     today = now.date().isoformat()
-    with open(ROOT / "tracker.csv", newline="") as f:
-        tracker = list(csv.DictReader(f))
-    store = load("postings.json", {})
+    tracker = read_tracker()
+    store = {k: v for k, v in load("postings.json", {}).items()
+             if isinstance(v, dict) and isinstance(v.get("url"), str) and safe_url(v["url"])}  # no usable link: skip
     postings = [p for p in store.values() if not p.get("gone")]
     descriptions = load("descriptions.json", {})
     details = load("details.json", {})
-    log = load("sweep_log.json", [])
-    inbox = load("inbox.json", [])
+    log = [x for x in load("sweep_log.json", []) if isinstance(x, dict)]
+    inbox = [i for i in load("inbox.json", []) if isinstance(i, dict)]
     applied = {u: (v if isinstance(v, str) else "") for u, v in load("applied.json", {}).items() if v}
     stages = load("stages.json", {})
     seen_replies = load("seen.json", {})  # reply notices the user has already looked at
-    requests = {i["key"]: i for i in inbox if i.get("type") == "mail" and i.get("status") != "done" and i.get("key")}
+    requests = {s(i.get("key")): i for i in inbox
+                if i.get("type") == "mail" and i.get("status") != "done" and s(i.get("key"))}
     last = log[-1] if log else None
     by_url = {r["source_url"]: r for r in tracker if r["source_url"]}
 
@@ -133,59 +260,70 @@ def build():
 
     def add(key, company, role, url, seen, kind, row=None, location="", posting=None):
         posting = posting or {}
-        d = details.get(key) or (details.get(f'tracker:{row["id"]}') if row else None) or {}
-        auto = posting.get("auto") or {}
+        raw_url = s(url)
+        d = clean_details(details.get(key) or (details.get(f'tracker:{row["id"]}') if row else None))
+        auto = posting.get("auto") if isinstance(posting.get("auto"), dict) else {}
+        auto = {"verdict": s(auto.get("verdict")), "stipend": s(auto.get("stipend")),
+                "reasons": [s(x) for x in auto.get("reasons") or [] if s(x)] if isinstance(auto.get("reasons"), list) else []}
+        why = s(posting.get("why_check"))
         if d:
-            state = d.get("verdict", "unknown")
-            label, cls, rank = VERDICT.get(state, VERDICT["unknown"])
+            state = d["verdict"]
+            label, cls, rank = VERDICT[state]
         elif posting.get("bucket") == "check":
             state, cls, rank = "check", "", 4
-            label = "Check location" if "location" in posting.get("why_check", "") else "Check role"
+            label = "Check location" if "location" in why else "Check role"
         else:
-            label, cls, rank = AUTO.get(auto.get("verdict", "ok"), AUTO["ok"])
-            state = "no" if auto.get("verdict") == "no" else "unreviewed"
+            label, cls, rank = AUTO.get(auto["verdict"] or "ok", AUTO["ok"])
+            state = "no" if auto["verdict"] == "no" else "unreviewed"
         if posting.get("gone"):
             label, cls, rank = "Closed", "", 7
-        o = {"key": key, "company": company, "role": role, "url": url, "seen": seen, "kind": kind,
-             "location": location, "verdictLabel": label, "verdictCls": cls, "rank": rank, "state": state,
-             "researched": bool(d), "details": d, "auto": auto, "whyCheck": posting.get("why_check", ""),
-             "posted": posting.get("posted", ""), "deadline": posting.get("deadline", ""),
+        o = {"key": key, "company": s(company), "role": s(role), "url": safe_url(raw_url), "seen": s(seen),
+             "kind": kind, "location": s(location), "verdictLabel": label, "verdictCls": pill_cls(cls),
+             "rank": rank, "state": state, "researched": bool(d), "details": d, "auto": auto, "whyCheck": why,
+             "posted": s(posting.get("posted")), "deadline": s(posting.get("deadline")),
              "closed": bool(posting.get("gone")),
-             "description": posting.get("description") or descriptions.get(url, ""),
-             "search": search_links(company), "applied": url in applied, "appliedOn": applied.get(url, ""),
-             "mailTo": d.get("mail_to", ""), "mailReq": requests.get(key, {}).get("added", "")}
-        st = dict(stages.get(key) or {})
+             "description": s(posting.get("description")) or s(descriptions.get(raw_url)),
+             "search": search_links(company), "applied": False, "appliedOn": "",
+             "mailTo": d.get("mail_to", ""), "mailReq": s(requests.get(key, {}).get("added"))}
+        # applied.json is keyed by the URL the page showed (the safe form); older entries by the raw one.
+        hit = raw_url if raw_url in applied else (o["url"] if o["url"] in applied else None)
+        o["applied"], o["appliedOn"] = hit is not None, applied.get(hit, "") if hit is not None else ""
+        st = stages.get(key) if isinstance(stages.get(key), dict) else {}
         if o["applied"] or st:
-            st.setdefault("stage", "applied")
+            stage = s(st.get("stage"))
+            due = s(st.get("due"))
+            st = {"stage": stage if stage in STAGE else "applied", "due": due[:10] if is_date(due) else "",
+                  "note": s(st.get("note"))[:200], "updated": s(st.get("updated"))}
             o["applied"] = True
             o["stage"] = st
-            o["stageLabel"], o["stageCls"], o["stageRank"] = STAGE.get(st["stage"], STAGE["applied"])
+            o["stageLabel"], o["stageCls"], o["stageRank"] = STAGE[st["stage"]]
         if row:
             o["evidence"] = row["comp_evidence"]
             o["notes"] = row["notes"]
             if kind == "mail":
-                st = row["status"]
-                o["mail"] = {"status": st, "label": MAIL_LABEL.get(st, st), "cls": st, "to": row["contact_email"],
-                             "sent": row["date_sent"], "followup": row["followup1_date"] if st == "sent" else "",
+                st = row["status"] if row["status"] in STATUSES else "unknown"
+                o["mail"] = {"status": st, "label": MAIL_LABEL.get(st, "Unknown status"), "cls": pill_cls(st),
+                             "to": row["contact_email"], "sent": row["date_sent"],
+                             "followup": row["followup1_date"] if st == "sent" and is_date(row["followup1_date"]) else "",
                              "contact": row["contact_name"], "next": row["next_action"]}
                 if st == "replied":
                     lab, c, text = reply_verdict(row)
-                    o["mail"].update(label=lab, cls=c, reply=text, replyDate=row["reply_date"],
+                    o["mail"].update(label=lab, cls=pill_cls(c), reply=text, replyDate=row["reply_date"],
                                      unseen=seen_replies.get(key) != row["reply_date"])
                 if st == "lead" and not o["mailTo"]:
-                    o["mailTo"] = row["contact_email"]
+                    o["mailTo"] = email_or_blank(row["contact_email"])
         data[key] = o
         return o
 
     # Postings (apply yourself), closed ones the user cared about, then tracker rows.
     companies = set()
     for p in postings:
-        add(p["url"], nice(p["company"]), p["title"], p["url"], p["first_seen"], "apply",
+        add(p["url"], nice(p.get("company")), p.get("title"), p["url"], p.get("first_seen"), "apply",
             by_url.get(p["url"]), p.get("location", ""), p)
-        companies.add(key_of(p["company"]))
+        companies.add(key_of(p.get("company")))
     for p in store.values():
         if p.get("gone") and (p["url"] in details or p["url"] in applied):
-            add(p["url"], nice(p["company"]), p["title"], p["url"], p["first_seen"], "apply",
+            add(p["url"], nice(p.get("company")), p.get("title"), p["url"], p.get("first_seen"), "apply",
                 by_url.get(p["url"]), p.get("location", ""), p)
     for r in tracker:
         key = f'tracker:{r["id"]}'
@@ -206,7 +344,7 @@ def build():
     applied_items = sorted((o for o in apply_items if o["applied"]),
                            key=lambda o: (o["stageRank"], o["company"].lower()))
     in_play = [o for o in applied_items if o["stage"]["stage"] in ("applied", "assessment", "interview")]
-    deadlines = sorted((o for o in in_play if is_date(o["stage"].get("due", ""))), key=lambda o: o["stage"]["due"])
+    deadlines = sorted((o for o in in_play if o["stage"]["due"]), key=lambda o: o["stage"]["due"])
     soon = (now.date() + dt.timedelta(days=3)).isoformat()
     week_ago = (now.date() - dt.timedelta(days=7)).isoformat()
     due_now = [o for o in deadlines if week_ago <= o["stage"]["due"] <= soon]
@@ -217,18 +355,21 @@ def build():
 
     replies = [o for o in mail_items if o["mail"]["status"] == "replied" and o["mail"].get("unseen")]
     drafted = [o for o in mail_items if o["mail"]["status"] == "drafted"]
-    followups = [o for o in mail_items if o["mail"]["followup"] and o["mail"]["followup"] <= today]
+    followups = [o for o in mail_items if o["mail"]["followup"] and o["mail"]["followup"][:10] <= today]
     sent = [o for o in mail_items if o["mail"]["status"] in ("sent", "followed_up", "replied", "closed")]
     needs = due_now + replies + drafted + matches + followups + unreviewed
 
+    def pill(cls, label):
+        return f'<span class="pill {esc(pill_cls(cls))}">{esc(label)}</span>'
+
     def row(o, check=False):
         box = ""
-        if check:
+        if check and o["url"]:
             box = (f'<input type="checkbox" data-url="{esc(o["url"])}"{" checked" if o["applied"] else ""} '
                    f'title="Tick when you have applied">')
-        pill = f'<span class="pill {o["verdictCls"]}">{o["verdictLabel"]}</span>'
+        tag = pill(o["verdictCls"], o["verdictLabel"])
         if o["mailTo"] and o["kind"] == "apply":
-            pill = '<span class="pill lead" title="A hiring email is published">✉ Email possible</span>' + pill
+            tag = '<span class="pill lead" title="A hiring email is published">✉ Email possible</span>' + tag
         bits = [esc((o["location"] or o.get("evidence", ""))[:70])]
         if o.get("bounced"):
             bits = ["Email bounced — apply on their site"]
@@ -245,7 +386,7 @@ def build():
               (" dim" if o["state"] in ("no", "check") or o["closed"] else "")
         return (f'<li class="{cls}" data-key="{esc(o["key"])}" tabindex="0">{box}<div class="grow">'
                 f'<b>{esc(o["company"])}</b><div class="role">{esc(o["role"])}</div>{meta}</div>'
-                f'<div class="side">{pill}<span class="chev">›</span></div></li>')
+                f'<div class="side">{tag}<span class="chev">›</span></div></li>')
 
     def mail_row(o, tag=""):
         m = o["mail"]
@@ -258,27 +399,27 @@ def build():
             bits.append(f'<time data-t="{esc(m["sent"])}" data-abs></time>')
         if m["followup"]:
             bits.append(f'follow-up <time data-t="{esc(m["followup"])}" data-abs></time>')
-        pill = tag or f'<span class="pill {m["cls"]}">{m["label"]}</span>'
+        tag = tag or pill(m["cls"], m["label"])
         return (f'<li class="row open" data-key="{esc(o["key"])}" tabindex="0"><div class="grow"><b>{esc(o["company"])}</b>'
                 f'<div class="role">{esc(o["role"])}</div>{said}<div class="meta">{" · ".join(bits)}</div></div>'
-                f'<div class="side">{pill}<span class="chev">›</span></div></li>')
+                f'<div class="side">{tag}<span class="chev">›</span></div></li>')
 
     def app_row(o, tag=""):
         st = o["stage"]
         bits = []
         if o["appliedOn"]:
             bits.append(f'applied <time data-t="{esc(o["appliedOn"])}" data-abs></time>')
-        if is_date(st.get("due", "")):
+        if st["due"]:
             late = " late" if st["due"] < today else ""
-            bits.append(f'<b class="due{late}">{STAGE.get(st["stage"], STAGE["applied"])[0].lower()} due '
+            bits.append(f'<b class="due{late}">{esc(STAGE[st["stage"]][0].lower())} due '
                         f'<time data-t="{esc(st["due"])}" data-abs></time></b>')
         if o["closed"]:
             bits.append("posting now closed")
         note = f'<div class="meta">{esc(st["note"])}</div>' if st.get("note") else ""
-        pill = tag or f'<span class="pill {o["stageCls"]}">{o["stageLabel"]}</span>'
+        tag = tag or pill(o["stageCls"], o["stageLabel"])
         return (f'<li class="row open" data-key="{esc(o["key"])}" tabindex="0"><div class="grow"><b>{esc(o["company"])}</b>'
                 f'<div class="role">{esc(o["role"])}</div><div class="meta">{" · ".join(bits)}</div>{note}</div>'
-                f'<div class="side">{pill}<span class="chev">›</span></div></li>')
+                f'<div class="side">{tag}<span class="chev">›</span></div></li>')
 
     def all_row(o):
         if o["kind"] == "mail":
@@ -291,23 +432,24 @@ def build():
             tag, cls = o["verdictLabel"], o["verdictCls"]
         return (f'<li class="row tight open" data-key="{esc(o["key"])}" tabindex="0"><div class="grow"><b>{esc(o["company"])}</b> '
                 f'<span class="role inline">{esc(o["role"])}</span></div>'
-                f'<div class="side"><span class="pill {cls}">{tag}</span><span class="chev">›</span></div></li>')
+                f'<div class="side">{pill(cls, tag)}<span class="chev">›</span></div></li>')
 
     def link_row(item):
-        text = item.get("text", "")
+        text = s(item.get("text"))
         m = re.search(r"https?://\S+", text)
         shown = esc(text if len(text) < 90 else text[:87] + "…")
-        if m:
-            shown = f'<a href="{esc(m.group(0))}">{shown}</a>'
+        link = safe_url(m.group(0)) if m else ""
+        if link:
+            shown = f'<a href="{esc(link)}">{shown}</a>'
         done = item.get("status") == "done"
-        result = f'<div class="role">{esc(item.get("result", ""))}</div>' if item.get("result") else ""
+        result = f'<div class="role">{esc(item.get("result"))}</div>' if s(item.get("result")) else ""
         if item.get("type") == "mail":
-            pill = f'<span class="pill {"replied" if done else "apply"}">{"Drafted" if done else "Draft requested"}</span>'
-            return (f'<li class="row open" data-key="{esc(item.get("key", ""))}" tabindex="0"><div class="grow"><b>{shown}</b>{result}'
-                    f'<div class="meta">requested {when(item.get("added", ""))}</div></div><div class="side">{pill}<span class="chev">›</span></div></li>')
-        pill = f'<span class="pill {"replied" if done else "apply"}">{"Researched" if done else "Queued"}</span>'
-        return (f'<li class="row"><div class="grow">{shown}{result}<div class="meta">added {when(item.get("added", ""))}</div>'
-                f'</div><div class="side">{pill}</div></li>')
+            tag = pill("replied" if done else "apply", "Drafted" if done else "Draft requested")
+            return (f'<li class="row open" data-key="{esc(item.get("key"))}" tabindex="0"><div class="grow"><b>{shown}</b>{result}'
+                    f'<div class="meta">requested {when(s(item.get("added")))}</div></div><div class="side">{tag}<span class="chev">›</span></div></li>')
+        tag = pill("replied" if done else "apply", "Researched" if done else "Queued")
+        return (f'<li class="row"><div class="grow">{shown}{result}<div class="meta">added {when(s(item.get("added")))}</div>'
+                f'</div><div class="side">{tag}</div></li>')
 
     def lst(rows, empty):
         return f"<ul>{''.join(rows)}</ul>" if rows else f'<p class="empty">{empty}</p>'
@@ -325,10 +467,10 @@ def build():
     banners = ""
     for o in replies:
         m = o["mail"]
-        tone = {"replied": "", "bounced": " bad", "apply": " soft"}[m["cls"]]
+        tone = {"replied": "", "bounced": " bad", "apply": " soft"}.get(m["cls"], "")
         banners += (f'<div class="banner{tone} open reply" data-key="{esc(o["key"])}" data-stamp="{esc(m["replyDate"])}">'
                     f'<button class="x" aria-label="Dismiss">×</button><b>{esc(o["company"])} replied — '
-                    f'{m["label"].replace("Reply: ", "")}.</b> {esc(m.get("reply", ""))}</div>')
+                    f'{esc(m["label"].replace("Reply: ", ""))}.</b> {esc(m.get("reply", ""))}</div>')
     if drafted:
         banners += f'<div class="banner soft">{len(drafted)} email draft(s) waiting for your approval in Claude.</div>'
 
@@ -340,25 +482,34 @@ def build():
         bounce_note = (f'<p class="warnline">{len(bounced_rows)} of {len(mailed_rows)} companies emailed bounced. '
                        f'Above 1 in 10 a new Gmail account risks being flagged; only confirmed addresses from here.</p>')
 
+    def num(x):
+        try:
+            return float(x)
+        except (TypeError, ValueError):
+            return 0.0
+
     health_ok, health = True, "OK"
     if not last:
         health_ok, health = False, "No sweep has run yet"
-    elif last["read"] < 0.9 * last["boards"]:
-        health_ok, health = False, f'Last sweep read only {last["read"]} of {last["boards"]} sources'
+    elif num(last.get("read")) < 0.9 * num(last.get("boards")):
+        health_ok, health = False, f'Last sweep read only {s(last.get("read"))} of {s(last.get("boards"))} sources'
 
     queued = [i for i in inbox if i.get("status") != "done"]
     everything = sorted(data.values(), key=lambda o: (o["closed"], o["company"].lower()))
+    nonce = secrets.token_urlsafe(18)
     fill = {
-        "SWEEP_TIME": esc(last["time"]) if last else "",
-        "SWEEP_BOARDS": f'{last["read"]}/{last["boards"]}' if last else "",
-        "SWEEP_EVERY": str(SWEEP_EVERY_H),
-        "HEALTH": "" if health_ok else "⚠ ",
+        "NONCE": nonce,
+        # Values that land inside the script are JSON literals, never HTML-escaped text in a JS string.
+        "SWEEP_TIME": script_json(s(last.get("time")) if last else ""),
+        "SWEEP_BOARDS": script_json(f'{s(last.get("read"))}/{s(last.get("boards"))}' if last else ""),
+        "SWEEP_EVERY": script_json(SWEEP_EVERY_H),
+        "HEALTH": script_json("" if health_ok else "⚠ "),
         "N_NEW": str(len(needs)), "N_APPLY": str(len(open_apply)), "N_MAIL": str(len(sent)),
         "N_APPLIED": str(len(in_play)),
         "APPLIED": lst([app_row(o) for o in applied_items],
                        "Nothing yet. Tick a role in To apply (or press “I have applied” on its page) once you "
                        "have submitted the form; it moves here and you can track assessments and interviews."),
-        "STAGES": json.dumps([[k, label] for k, label, _ in STAGES]),
+        "STAGES": script_json([[k, label] for k, label, _ in STAGES]),
         "N_ALL": str(len(everything)), "N_LINKS": str(len(queued)),
         "MAIL_BADGE": f'<i class="badge" id="badge" title="new replies">{len(replies)}</i>' if replies else "",
         "BANNERS": banners,
@@ -371,11 +522,11 @@ def build():
                      "Paste a job link below. Claude researches each one on its next check, adds it to "
                      "the tracker and drafts an email if the company publishes a hiring address. "
                      "Cold-email requests you start from an opportunity page also appear here."),
-        "DATA": json.dumps(data, ensure_ascii=False).replace("<", "\\u003c"),
+        "DATA": script_json(data),
     }
     # One pass, so text that happens to contain a %%TOKEN%% is never expanded.
     page = re.sub(r"%%(\w+)%%", lambda m: fill.get(m.group(1), m.group(0)), TEMPLATE)
-    write_atomic(OUT, page)
+    write_text(OUT, page)
 
     # ---- alerts for the widget (menu-bar count, notifications, digest, Reminders)
     def fact(o, *names):
@@ -391,14 +542,14 @@ def build():
                       "deadline": o["deadline"] if is_date(o["deadline"]) else ""})
     for o in unreviewed:
         items.append({"key": o["key"], "kind": "unreviewed", "title": f'{o["company"]} — {o["role"]}',
-                      "subtitle": "New, not reviewed yet", "body": "; ".join(o["auto"].get("reasons", []))[:180],
+                      "subtitle": "New, not reviewed yet", "body": "; ".join(o["auto"]["reasons"])[:180],
                       "url": o["url"], "since": o["seen"], "deadline": o["deadline"] if is_date(o["deadline"]) else ""})
     in_two_days = (now.date() + dt.timedelta(days=2)).isoformat()
     for o in deadlines:
         due = o["stage"]["due"]
         if today <= due <= in_two_days:
             items.append({"key": f'due:{o["key"]}:{due}', "kind": "deadline",
-                          "title": f'{o["company"]}: {o["stageLabel"].lower()} due {dt.date.fromisoformat(due):%-d %b}',
+                          "title": f'{o["company"]}: {o["stageLabel"].lower()} due {short_day(due)}',
                           "subtitle": o["role"], "body": o["stage"].get("note", ""), "url": o["url"],
                           "since": due, "deadline": due})
     for o in drafted:
@@ -412,9 +563,8 @@ def build():
     digest = []
     if due_now:
         digest.append(f'{len(due_now)} deadline(s): ' + ", ".join(
-            f'{o["company"]} {dt.date.fromisoformat(o["stage"]["due"]):%-d %b}' for o in due_now[:3]))
+            f'{o["company"]} {short_day(o["stage"]["due"])}' for o in due_now[:3]))
     if matches:
-        oldest = min(matches, key=lambda o: o["posted"] if is_date(o["posted"]) else "9")
         digest.append(f'{len(matches)} to apply ({", ".join(o["company"] for o in matches[:3])}'
                       f'{"…" if len(matches) > 3 else ""})')
     if unreviewed:
@@ -432,7 +582,7 @@ def build():
               "health": {"ok": health_ok, "text": health},
               "digest": " · ".join(digest) or "Nothing waiting on you today.",
               "items": items}
-    write_atomic(ALERTS, json.dumps(alerts, indent=1, ensure_ascii=False))
+    write_json(ALERTS, alerts)
 
     missing = [o["company"] for o in live if not o["researched"] and o["state"] == "unreviewed"]
     print(f"dashboard written: {len(needs)} need you ({len(matches)} to apply, {len(unreviewed)} unreviewed), "
@@ -442,7 +592,7 @@ def build():
 
 TEMPLATE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-%%NONCE%%'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; object-src 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Intern Radar</title>
 <style>
@@ -616,8 +766,8 @@ dt { color:var(--mute); } dd { margin:0; }
   <button type="submit" aria-label="Send to Claude">↑</button>
 </form>
 <div class="note" id="note"></div>
-<script id="data" type="application/json">%%DATA%%</script>
-<script>
+<script id="data" type="application/json" nonce="%%NONCE%%">%%DATA%%</script>
+<script nonce="%%NONCE%%">
 const DATA = JSON.parse(document.getElementById('data').textContent);
 const host = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.radar;
 if (host) document.documentElement.classList.add('widget');
@@ -625,6 +775,17 @@ const store = { get(k){ try { return localStorage.getItem(k); } catch(e){ return
                 set(k,v){ try { localStorage.setItem(k,v); } catch(e){} } };
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const hostOf = u => { try { return new URL(u).hostname.replace(/^www\./,''); } catch(e){ return ''; } };
+/* Only http(s) (and mailto: where an email link is expected) ever reaches an href. Browsers strip leading
+   spaces and control characters before reading a scheme, so they are stripped here too. */
+const safeUrl = (u, mail) => {
+  const t = String(u == null ? '' : u).replace(/[\u0000-\u0020\u007f\u2028\u2029]/g, '');
+  if (!t) return '';
+  let p; try { p = new URL(t); } catch(e){ return ''; }
+  if (p.protocol === 'http:' || p.protocol === 'https:') return p.hostname ? t : '';
+  return (mail && p.protocol === 'mailto:') ? t : '';
+};
+const CLS = new Set(['', 'sent', 'followed_up', 'lead', 'replied', 'bounced', 'apply', 'drafted', 'unknown']);
+const cls = c => CLS.has(String(c == null ? '' : c)) ? esc(c || '') : '';
 
 function show(tab){
   document.querySelectorAll('.tab').forEach(t => t.setAttribute('aria-selected', t.dataset.tab === tab));
@@ -649,24 +810,27 @@ function paintTimes(){
     if (el.hasAttribute('data-rel')) { const n = Math.floor((Date.now() - d) / 86400000); el.textContent = n <= 0 ? 'today' : n + ' d ago'; return; }
     el.textContent = (t.length === 10 || el.hasAttribute('data-abs')) ? dayFmt.format(d) : rel(d);
   });
-  const last = '%%SWEEP_TIME%%', el = document.getElementById('sweep');
+  const last = %%SWEEP_TIME%%, el = document.getElementById('sweep');
   if (!last) { el.textContent = 'no sweep yet'; return; }
   const d = new Date(last), next = new Date(d.getTime() + %%SWEEP_EVERY%% * 3600000);
-  el.textContent = '%%HEALTH%%swept ' + rel(d) + ' · %%SWEEP_BOARDS%% boards · next ' + timeFmt.format(next);
+  if (isNaN(d)) { el.textContent = 'last sweep time unreadable'; return; }
+  el.textContent = %%HEALTH%% + 'swept ' + rel(d) + ' · ' + %%SWEEP_BOARDS%% + ' boards · next ' + timeFmt.format(next);
 }
 paintTimes(); setInterval(paintTimes, 30000);
 
 /* ---------- detail page ---------- */
-function linkBtn(l, primary){
-  return `<a class="btn${primary ? ' primary' : ''}" href="${esc(l.url)}"><span>${esc(l.label)}</span>` +
-         `<small>${esc(l.note || hostOf(l.url))} <span class="arrow">↗</span></small></a>`;
+function linkBtn(l, primary, mail){
+  const u = safeUrl(l && l.url, mail);
+  if (!u) return '';
+  return `<a class="btn${primary ? ' primary' : ''}" href="${esc(u)}"><span>${esc(l.label)}</span>` +
+         `<small>${esc(l.note || hostOf(u) || u.replace(/^mailto:/i, ''))} <span class="arrow">↗</span></small></a>`;
 }
 function detailHTML(o){
   const d = o.details || {}, m = o.mail, parts = [];
   const pills = [];
-  if (o.researched) pills.push(`<span class="pill ${o.verdictCls}">${esc(o.verdictLabel)}</span>`);
-  if (m) pills.push(`<span class="pill ${m.cls}">${esc(m.label)}</span>`);
-  else pills.push(`<span class="pill ${o.applied ? (o.stageCls || 'sent') : 'apply'}">${o.applied ? esc(o.stageLabel || 'Applied') : 'Apply yourself'}</span>`);
+  if (o.researched) pills.push(`<span class="pill ${cls(o.verdictCls)}">${esc(o.verdictLabel)}</span>`);
+  if (m) pills.push(`<span class="pill ${cls(m.cls)}">${esc(m.label)}</span>`);
+  else pills.push(`<span class="pill ${o.applied ? cls(o.stageCls || 'sent') : 'apply'}">${o.applied ? esc(o.stageLabel || 'Applied') : 'Apply yourself'}</span>`);
   parts.push(`<div class="dhead"><button class="back" id="back">‹ Back</button><h2>${esc(o.company)}</h2>` +
              `<div class="role">${esc(o.role)}</div><div class="pills">${pills.join('')}</div></div>`);
 
@@ -690,12 +854,13 @@ function detailHTML(o){
     parts.push(`<div class="block"><h3>Your cold email</h3><dl>${rows.map(r => `<dt>${esc(r[0])}</dt><dd>${esc(r[1])}</dd>`).join('')}</dl></div>`);
   }
 
-  const apply = (d.apply && d.apply.length) ? d.apply : (o.url ? [{label:'Open the posting', url:o.url}] : []);
-  if (apply.length) parts.push(`<div class="block"><h3>Where to apply</h3>${apply.map((l,i) => linkBtn(l, i === 0)).join('')}</div>`);
+  const given = (d.apply || []).filter(l => safeUrl(l && l.url, true));
+  const apply = given.length ? given : (safeUrl(o.url) ? [{label:'Open the posting', url:o.url}] : []);
+  if (apply.length) parts.push(`<div class="block"><h3>Where to apply</h3>${apply.map((l,i) => linkBtn(l, i === 0, true)).join('')}</div>`);
 
   const people = d.contacts || [];
   let ppl = people.map(c => `<div class="person"><div class="line"><b>${esc(c.name || 'Contact')}</b>` +
-      (c.url ? ` <a href="${esc(c.url)}">profile ↗</a>` : '') + `</div>` +
+      (safeUrl(c.url) ? ` <a href="${esc(safeUrl(c.url))}">profile ↗</a>` : '') + `</div>` +
       (c.email ? `<div class="line"><code>${esc(c.email)}</code><button class="copy" data-copy="${esc(c.email)}">Copy</button></div>` : '') +
       (c.note ? `<div class="meta">${esc(c.note)}</div>` : '') + `</div>`).join('');
   if (d.contact_note) ppl += `<p class="fine">${esc(d.contact_note)}</p>`;
@@ -712,18 +877,18 @@ function detailHTML(o){
   if (facts.length) parts.push(`<div class="block"><h3>Key facts</h3><dl>${facts.map(f => `<dt>${esc(f[0])}</dt><dd>${esc(f[1])}</dd>`).join('')}</dl></div>`);
 
   const c = d.company || {};
-  if (c.about || c.website || c.linkedin) {
+  if (c.about || safeUrl(c.website) || safeUrl(c.linkedin)) {
     parts.push(`<div class="block"><h3>Company</h3>${c.about ? `<p class="fit">${esc(c.about)}</p>` : ''}` +
       `<div style="margin-top:6px">${c.website ? linkBtn({label:'Careers / website', url:c.website}) : ''}` +
       `${c.linkedin ? linkBtn({label:'Company page on LinkedIn', url:c.linkedin}) : ''}</div></div>`);
   }
 
-  parts.push(`<div class="block"><h3>Find the role and recruiters elsewhere</h3>${o.search.map(l => linkBtn(l)).join('')}` +
+  parts.push(`<div class="block"><h3>Find the role and recruiters elsewhere</h3>${(o.search || []).map(l => linkBtn(l)).join('')}` +
              `<p class="fine">These are live searches; sign in to LinkedIn to see people results.</p></div>`);
 
   if (o.description) parts.push(`<div class="block jd"><h3>Posting</h3><details><summary>Show the full posting text</summary><pre>${esc(o.description)}</pre></details></div>`);
 
-  const src = d.sources || [];
+  const src = (d.sources || []).map(u => safeUrl(u)).filter(Boolean);
   if (src.length) parts.push(`<div class="block src"><h3>Sources</h3>${src.map(u => `<a href="${esc(u)}">${esc(u)}</a>`).join('')}</div>`);
   parts.push(`<div class="block"><p class="fine">${d.researched ? 'Researched ' + day(d.researched) + '. ' : ''}Pay figures marked unverified come from job aggregators, not the company.</p></div>`);
   return parts.join('');
@@ -735,7 +900,7 @@ function appBlock(o){
       `<span>I have applied to this</span><span>✓</span></button><p class="fine">Moves it to the Applied tab so you can track the assessment, interview and outcome.</p></div>`;
   const st = o.stage || {};
   return `<div class="block" id="app" data-key="${esc(o.key)}"><h3>Your application${o.appliedOn ? ' · applied ' + day(o.appliedOn) : ''}</h3>` +
-    `<div class="chips">${['applied','assessment','interview','offer','rejected','withdrawn'].map(id => STAGES.find(x => x[0] === id)).map(s => `<button class="chip${st.stage === s[0] ? ' on' : ''}" data-stage="${s[0]}">${esc(s[1])}</button>`).join('')}</div>` +
+    `<div class="chips">${['applied','assessment','interview','offer','rejected','withdrawn'].map(id => STAGES.find(x => x[0] === id)).filter(Boolean).map(s => `<button class="chip${st.stage === s[0] ? ' on' : ''}" data-stage="${esc(s[0])}">${esc(s[1])}</button>`).join('')}</div>` +
     `<label class="field">Next deadline <input type="date" id="due" value="${esc(st.due || '')}"></label>` +
     `<label class="field">Note <input type="text" id="snote" maxlength="200" placeholder="e.g. online assessment link received" value="${esc(st.note || '')}"></label>` +
     `<div class="person" style="border:0;padding:0"><div class="line"><span class="fine" id="saved">A deadline is added to Reminders and to your alerts.</span>` +

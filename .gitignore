@@ -12,8 +12,11 @@ resume/base.json
 
 # Resumes and any other PDFs
 *.pdf
-Aditya_Kumar_Singh_Resume*.pdf
+*_Resume*.pdf
 resume/*.pdf
+resume/.*.html
+*.bak
+.*.tmp
 
 # Build output and local clutter
 widget/InternRadar.app/
@@ -22,3 +25,5 @@ __pycache__/
 .DS_Store
 *.tmp
 .claude/
+.coverage
+htmlcov/
